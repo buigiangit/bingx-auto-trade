@@ -84,26 +84,32 @@ test('keeps read-only reviews at skip when the model tries to approve without a 
   assert.doesNotMatch(result.reason, /Mở LONG/);
 });
 
-test('sends the running M5 quote separately from closed candles', async () => {
+test('sends the running M5 quote separately and reads the proposed absolute stop', async () => {
   const input = market({
     side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
     referencePrice: 104, stopDistance: 4, takeDistance: 6, private: OMIT,
   });
   input.snapshot.m5 = candles(M5_MS);
   let requests = 0;
+  let result = { decision: 'approve', reason: 'M5 hồi đúng hướng.', stopLossPrice: 102.5 };
   const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async (_url, request) => {
     requests++;
-    const sent = JSON.parse(JSON.parse(request.body).input);
+    const body = JSON.parse(request.body);
+    const sent = JSON.parse(body.input);
     assert.equal(sent.candidate.timeframe, 'M5');
     assert.equal(sent.candidate.referencePrice, 104);
+    assert.equal(sent.candidate.furthestStopPrice, 100);
     assert.equal(sent.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
+    assert.ok(body.text.format.schema.required.includes('stopLossPrice'));
     assert.doesNotMatch(request.body, new RegExp(OMIT));
-    return outcome('approve', 'M5 hồi đúng hướng.');
+    return Response.json(message([{ type: 'output_text', text: JSON.stringify(result) }]));
   } });
-  assert.equal((await analyzer.analyze(input)).decision, 'approve');
+  assert.deepEqual(await analyzer.analyze(input), result);
+  result = { ...result, stopLossPrice: null };
+  await assert.rejects(analyzer.analyze(input), /điểm SL không hợp lệ/);
   input.snapshot.m5.push({ ...input.snapshot.m5.at(-1), openTime: DECISION_TIME });
   await assert.rejects(analyzer.analyze(input), /Tín hiệu M5/);
-  assert.equal(requests, 1);
+  assert.equal(requests, 2);
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {

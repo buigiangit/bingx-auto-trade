@@ -95,7 +95,8 @@ function makeExchange(t, { mode = 'vst', side = 'LONG', ...options } = {}) {
     },
   };
   const create = () => new ExchangeTrader({
-    statePath, symbol: SYMBOL, notional: '25', rewardRisk: 1.5, client, accountIdentity: 'mock-key', ...options,
+    statePath, symbol: SYMBOL, notional: '25', rewardRisk: 1.5,
+    client, accountIdentity: 'mock-key', ...options,
   });
   return { create, client, state: () => StateFile.read(statePath) };
 }
@@ -276,38 +277,61 @@ test('AI approval cannot bypass signal expiry or a position opened during review
   }
 });
 
-for (const reverses of [false, true]) {
-  test(reverses ? 'a quote that loses the M5 crossing before submit blocks the order'
-    : 'an approved M5 crossing can submit before the candle closes', async t => {
+for (const { name, side, stop, quote, expected } of [
+  { name: 'M5 LONG uses the AI stop and sizes from notional', side: 'LONG', stop: 103.91, quote: 106.2 },
+  { name: 'M5 SHORT uses the AI stop and sizes from notional', side: 'SHORT', stop: 96.09, quote: 93.8 },
+  { name: 'a quote that loses the M5 crossing blocks the order', side: 'LONG', stop: 103.91, quote: 104,
+    expected: /giá mới không còn xác nhận tín hiệu M5/ },
+  { name: 'a quote past the AI stop blocks the order', side: 'LONG', stop: 105.8, quote: 105.7,
+    expected: /đã chạm hoặc vượt điểm SL/ },
+  { name: 'a missing AI stop blocks the order', side: 'LONG', quote: 106, expected: /AI trả điểm SL/ },
+  { name: 'an AI stop on the wrong side blocks the order', side: 'SHORT', stop: 93, quote: 94,
+    expected: /AI trả điểm SL/ },
+  { name: 'an AI stop beyond the technical limit blocks the order', side: 'LONG', stop: 95, quote: 106,
+    expected: /AI trả điểm SL/ },
+]) {
+  test(name, async t => {
+    const direction = side === 'LONG' ? 1 : -1;
+    const initialQuote = 100 + 6 * direction;
     const { create, client, state } = makeExchange(t, {
+      mode: 'live',
+      side,
       intrabar: true,
+      priceFeed: { latest: { price: initialQuote, timestamp: CLOSE_TIME + 19_000 } },
       async entryFilter({ signal }) {
         assert.equal(signal.candleTime, CLOSE_TIME);
         assert.equal(signal.observedAt, client.time - client.quoteAge);
+        assert.equal(client.quoteCalls, 0);
         assert.equal(state().intent, null);
-        if (reverses) client.quotePrice = 104;
-        return { decision: 'approve', reason: 'M5 hồi đúng hướng.' };
+        client.quotePrice = quote;
+        return { decision: 'approve', reason: 'M5 hồi đúng hướng.', stopLossPrice: stop };
       },
     });
     client.time = CLOSE_TIME + 20_000;
-    client.quotePrice = 106;
+    client.quotePrice = initialQuote;
     client.snapshot = async (_symbol, { includeM5 }) => {
       assert.equal(includeM5, true);
       return {
-        ...snapshot(1), m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+        ...snapshot(direction),
+        m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + direction * (i === 59 ? 4 : i / 10))),
       };
     };
     const trader = create();
     try {
-      const message = await trader.cycle();
-      if (reverses) {
-        assert.match(message, /giá mới không còn xác nhận tín hiệu M5/);
+      const message = await trader.cycle().catch(error => error.message);
+      if (expected) {
+        assert.match(message, expected);
         assert.equal(client.submissions.length, 0);
         assert.equal(state().intent, null);
       } else {
         assert.match(message, /đã xác nhận SL\/TP/);
+        assert.equal(client.quoteCalls, 1);
         assert.equal(client.submissions.length, 1);
         assert.equal(state().intent.candleTime, CLOSE_TIME);
+        assert.equal(state().intent.stop, side === 'LONG' ? '104.0' : '96.0');
+        assert.equal(state().intent.target, side === 'LONG' ? '109.5' : '90.5');
+        const plannedNotional = Number(client.submissions[0].quantity) * quote;
+        assert.ok(plannedNotional <= 25 && plannedNotional > 24.98);
         assert.ok(client.time < CLOSE_TIME + M5_MS);
       }
     } finally {
@@ -315,3 +339,20 @@ for (const reverses of [false, true]) {
     }
   });
 }
+
+test('skips unaffordable minimum quantities and targets that fail the after-cost test', async t => {
+  for (const [options, expected] of [
+    [{ notional: '1' }, /thấp hơn mức tối thiểu/],
+    [{ rewardRisk: 1 }, /Tỷ lệ TP\/SL.*thấp hơn/],
+  ]) {
+    const { create, client, state } = makeExchange(t, options);
+    const trader = create();
+    try {
+      await assert.rejects(trader.cycle(), expected);
+      assert.equal(client.submissions.length, 0);
+      assert.equal(state().intent, null);
+    } finally {
+      trader.close();
+    }
+  }
+});

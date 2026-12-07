@@ -6,7 +6,10 @@ import { DEFAULT_OPENAI_MODEL, OpenAIAnalyzer } from './ai.mjs';
 import { BingXClient } from './bingx.mjs';
 import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
+import { BingXPriceFeed } from './price-feed.mjs';
 import { evaluate } from './strategy.mjs';
+
+const STREAM_CHECK_INTERVAL_MS = 2_000;
 
 const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   paper  [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
@@ -133,7 +136,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader;
+  let trader, priceFeed;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -169,6 +172,15 @@ export async function run(args, {
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
+    let lastCycleMessage;
+    let lastCycleLogAt = 0;
+    const logCycle = message => {
+      const now = Date.now();
+      if (message === lastCycleMessage && now - lastCycleLogAt < 60_000) return;
+      lastCycleMessage = message;
+      lastCycleLogAt = now;
+      log(message);
+    };
     const ai = values.ai ? openAI(env) : null;
     const entryFilter = ai ? context => ai.analyzer.analyze({ ...context, signalAbort: signal }) : undefined;
     let cycle;
@@ -185,23 +197,35 @@ export async function run(args, {
       decimal(values.notional, 'notional', { exclusiveMin: true });
       const creds = credentials(env);
       const client = new BingXClient({ mode: command, ...creds });
+      if (command === 'live' && !values.once) priceFeed = new BingXPriceFeed(symbol);
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
+        priceFeed,
       });
-      cycle = async () => log(await trader.cycle());
+      priceFeed?.start();
+      cycle = async () => logCycle(await trader.cycle());
     }
 
     log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''} · ${statePath}`);
     while (!signal.aborted) {
+      const priceVersion = priceFeed?.version;
+      let waitForPrice = false;
       try {
         await cycle();
         if (values.once) return 0;
+        waitForPrice = Boolean(priceFeed && trader.canScanFast);
       } catch (error) {
-        log(error.message);
+        logCycle(error.message);
         if (values.once) return 1;
       }
-      await pause(pollSeconds * 1_000, undefined, { signal });
+      const pollMs = pollSeconds * 1_000;
+      if (waitForPrice) {
+        await pause(STREAM_CHECK_INTERVAL_MS, undefined, { signal });
+        await priceFeed.waitForPrice(priceVersion, pollMs - STREAM_CHECK_INTERVAL_MS, signal);
+      } else {
+        await pause(pollMs, undefined, { signal });
+      }
     }
     return 0;
   } catch (error) {
@@ -209,6 +233,7 @@ export async function run(args, {
     err(error.message);
     return 1;
   } finally {
+    priceFeed?.close();
     if (trader) await trader.close();
   }
 }
