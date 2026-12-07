@@ -4,7 +4,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { OpenAIAnalysisError } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
 import { StateFile } from './state.mjs';
-import { evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
+import { ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
@@ -136,10 +136,10 @@ function currentSignal(now, signal) {
 
 function reviewFingerprint(snapshot, signal) {
   // A reused review keeps its original quote and expiry. Only the identical
-  // closed history, side, and M5 candle can use it on a later price update.
+  // closed history, side, setup, and M5 candle can use it on a later price update.
   const key = signal.observedAt === undefined
     ? { snapshot, signal }
-    : { snapshot, side: signal.side, candleTime: signal.candleTime };
+    : { snapshot, side: signal.side, candleTime: signal.candleTime, setup: signal.setup };
   return hash(JSON.stringify(key));
 }
 
@@ -281,15 +281,17 @@ export class ExchangeTrader {
   #entryFilter;
   #reviewed;
   #intrabar;
+  #entryMode;
   #nextQuoteAt = 0;
   #priceFeed;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false, priceFeed }) {
+    entryFilter, intrabar = false, priceFeed, entryMode = 'strict' }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
+        || !ENTRY_MODES.includes(entryMode) || (entryMode === 'early' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
     }
@@ -301,6 +303,7 @@ export class ExchangeTrader {
     this.#maySubmit = maySubmit;
     this.#entryFilter = entryFilter;
     this.#intrabar = intrabar;
+    this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
     this.#store = new StateFile(statePath);
 
@@ -492,7 +495,7 @@ export class ExchangeTrader {
       throw new Error(`[${code}] ${this.#symbol} chưa xét điểm vào. ${reason}`, { cause: error });
     }
     const { h4, h1, m15 } = snapshot;
-    const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk) : null;
+    const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode) : null;
     if (assessment?.reason) return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
     const signal = assessment ? assessment.signal : evaluate(h4, h1, m15, this.#rewardRisk);
     if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
@@ -570,9 +573,11 @@ export class ExchangeTrader {
     await this.#client.syncClock();
     const quote = await this.#quote();
     if (signal.observedAt !== undefined) {
-      const confirmed = inspectM5(snapshot, quote, this.#rewardRisk);
-      if (!confirmed.signal || confirmed.signal.side !== signal.side || confirmed.signal.candleTime !== signal.candleTime) {
-        const detail = confirmed.reason ?? 'Hướng tín hiệu hoặc nến M5 đã thay đổi trong lúc chờ đặt lệnh.';
+      const confirmed = inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode);
+      const current = confirmed.signal;
+      if (!current || current.side !== signal.side || current.candleTime !== signal.candleTime
+          || current.setup?.kind !== signal.setup?.kind || current.setup?.level !== signal.setup?.level) {
+        const detail = confirmed.reason ?? 'Hướng, nến M5 hoặc điểm vào đã thay đổi trong lúc chờ đặt lệnh.';
         return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5. ${detail}`;
       }
     }

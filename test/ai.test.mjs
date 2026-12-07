@@ -88,6 +88,7 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
   const input = market({
     side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
     referencePrice: 104, stopDistance: 4, takeDistance: 6, private: OMIT,
+    setup: { kind: 'pullback', level: 98, h4: 'LONG', h1: 'NEUTRAL', private: OMIT },
   });
   input.snapshot.m5 = candles(M5_MS);
   let requests = 0;
@@ -99,6 +100,8 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
     assert.equal(sent.candidate.timeframe, 'M5');
     assert.equal(sent.candidate.referencePrice, 104);
     assert.equal(sent.candidate.furthestStopPrice, 100);
+    assert.deepEqual(sent.candidate.setup, { kind: 'pullback', level: 98, h4: 'LONG', h1: 'NEUTRAL' });
+    assert.match(body.instructions, /Một khung có thể là NEUTRAL/);
     assert.equal(sent.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
     assert.ok(body.text.format.schema.required.includes('stopLossPrice'));
     assert.doesNotMatch(request.body, new RegExp(OMIT));
@@ -107,6 +110,8 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
   assert.deepEqual(await analyzer.analyze(input), result);
   result = { ...result, stopLossPrice: null };
   await assert.rejects(analyzer.analyze(input), /điểm SL không hợp lệ/);
+  input.signal.setup.h1 = 'SHORT';
+  await assert.rejects(analyzer.analyze(input), /Điểm vào sớm/);
   input.snapshot.m5.push({ ...input.snapshot.m5.at(-1), openTime: DECISION_TIME });
   await assert.rejects(analyzer.analyze(input), /Tín hiệu M5/);
   assert.equal(requests, 2);

@@ -299,6 +299,42 @@ test('reports missing entry conditions and BingX rate limiting without submittin
   }
 });
 
+test('VST early mode sends an AI-approved breakout only if the fresh quote confirms the same setup', async t => {
+  for (const [finalPrice, expectedOrders, expectedLog] of [
+    [105.3, 1, /đã xác nhận SL\/TP.*SL theo AI: 103.1/],
+    [105, 0, /điểm vào đã thay đổi/],
+  ]) {
+    const { create, client, state } = makeExchange(t, {
+      intrabar: true,
+      entryMode: 'early',
+      async entryFilter({ signal }) {
+        assert.equal(signal.candleTime, CLOSE_TIME);
+        assert.deepEqual(signal.setup, { kind: 'breakout', level: 105, h4: 'LONG', h1: 'NEUTRAL' });
+        assert.equal(state().intent, null);
+        client.quotePrice = finalPrice;
+        return { decision: 'approve', reason: 'M5 đã vượt kháng cự M15.', stopLossPrice: 103.1 };
+      },
+    });
+    client.time = CLOSE_TIME + 20_000;
+    client.quotePrice = 105.4;
+    client.snapshot = async () => ({
+      ...snapshot(1),
+      h1: snapshot(0).h1,
+      m15: candles(M15_MS, Array(25).fill(104)),
+      m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+    });
+    const trader = create();
+    try {
+      assert.match(await trader.cycle(), expectedLog);
+      assert.equal(client.submissions.length, expectedOrders);
+      assert.equal(client.quoteCalls, 2);
+      assert.equal(state().intent?.state, expectedOrders ? 'protected' : undefined);
+    } finally {
+      trader.close();
+    }
+  }
+});
+
 for (const { name, side, stop, quote, expected } of [
   { name: 'M5 LONG uses the AI stop and sizes from notional', side: 'LONG', stop: 103.91, quote: 106.2 },
   { name: 'M5 SHORT uses the AI stop and sizes from notional', side: 'SHORT', stop: 96.09, quote: 93.8 },
