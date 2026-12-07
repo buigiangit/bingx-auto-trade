@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DEFAULT_OPENAI_MODEL, OpenAIAnalysisError, OpenAIAnalyzer } from '../src/ai.mjs';
+import { H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+
+const DECISION_TIME = H4_MS * 125_000;
+const SECRET = 'fixture-api-key';
+const OMIT = 'fixture-account-secret';
+const candles = width => Array.from({ length: 40 }, (_, index) => ({
+  openTime: DECISION_TIME - (40 - index) * width,
+  open: 100, high: 105, low: 98, close: 103, hidden: OMIT,
+}));
+
+function market(signal = {
+  side: 'LONG', candleTime: DECISION_TIME - M15_MS, stopDistance: 4, takeDistance: 6, private: OMIT,
+}) {
+  return {
+    symbol: 'BTC-USDT',
+    snapshot: { h4: candles(H4_MS), h1: candles(H1_MS), m15: candles(M15_MS), account: OMIT },
+    signal,
+    private: OMIT,
+  };
+}
+
+function message(content, status = 'completed') {
+  return {
+    status: 'completed',
+    output: [{ type: 'message', role: 'assistant', status, content }],
+  };
+}
+
+function outcome(decision, reason) {
+  return Response.json(message([{ type: 'output_text', text: JSON.stringify({ decision, reason }) }]));
+}
+
+test('sends a bounded closed-candle candidate in a strict, tool-free Responses request', async () => {
+  const analyzer = new OpenAIAnalyzer({
+    apiKey: SECRET,
+    fetchImpl: async (url, request) => {
+      assert.equal(url, 'https://api.openai.com/v1/responses');
+      assert.equal(request.method, 'POST');
+      assert.equal(request.headers.Authorization, 'Bearer ' + SECRET);
+      assert.equal(request.redirect, 'error');
+      assert.ok(request.signal instanceof AbortSignal);
+      assert.doesNotMatch(request.body, new RegExp(SECRET + '|' + OMIT));
+      const body = JSON.parse(request.body);
+      assert.equal(body.model, DEFAULT_OPENAI_MODEL);
+      assert.equal(body.store, false);
+      assert.equal(body.tools, undefined);
+      assert.equal(body.max_output_tokens, 300);
+      assert.deepEqual(body.reasoning, { effort: 'none' });
+      assert.equal(body.text.format.type, 'json_schema');
+      assert.equal(body.text.format.strict, true);
+      assert.equal(body.text.format.schema.additionalProperties, false);
+      const input = JSON.parse(body.input);
+      assert.deepEqual(input.candidate, {
+        side: 'LONG', candleTime: DECISION_TIME - M15_MS, stopDistance: 4, takeDistance: 6,
+      });
+      assert.equal(input.candles.h4.length, 12);
+      assert.equal(input.candles.h1.length, 18);
+      assert.equal(input.candles.m15.length, 24);
+      assert.deepEqual(input.candles.m15.at(-1), [DECISION_TIME - M15_MS, 100, 105, 98, 103]);
+      return outcome('approve', 'H4 và H1 đồng thuận.\n M15 đã hồi.');
+    },
+  });
+  assert.deepEqual(await analyzer.analyze(market()),
+    { decision: 'approve', reason: 'H4 và H1 đồng thuận. M15 đã hồi.' });
+});
+
+test('keeps read-only reviews at skip when the model tries to approve without a candidate', async () => {
+  const analyzer = new OpenAIAnalyzer({
+    apiKey: SECRET,
+    model: 'custom-structured-model',
+    fetchImpl: async (_url, request) => {
+      const body = JSON.parse(request.body);
+      assert.equal(body.model, 'custom-structured-model');
+      assert.equal(body.reasoning, undefined);
+      assert.equal(JSON.parse(body.input).candidate, null);
+      return outcome('approve', 'Mở LONG.');
+    },
+  });
+  const result = await analyzer.analyze(market(null));
+  assert.equal(result.decision, 'skip');
+  assert.doesNotMatch(result.reason, /Mở LONG/);
+});
+
+test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {
+  const responses = [
+    Response.json({ status: 'incomplete', output: [] }),
+    Response.json(message([{ type: 'refusal', refusal: OMIT }])),
+    Response.json(message([{ type: 'output_text', text: '{' }])),
+    Response.json(message([{ type: 'output_text', text: '{"decision":"approve","reason":"x","order":"buy"}' }])),
+  ];
+  for (const response of responses) {
+    const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async () => response });
+    await assert.rejects(analyzer.analyze(market()), error => {
+      assert.ok(error instanceof OpenAIAnalysisError);
+      assert.doesNotMatch(error.message, new RegExp(OMIT));
+      return true;
+    });
+  }
+});
+
+test('sanitizes HTTP errors and transport failures', async () => {
+  const analyzer = new OpenAIAnalyzer({
+    apiKey: SECRET,
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: SECRET } }), { status: 401 }),
+  });
+  await assert.rejects(analyzer.analyze(market()), error => {
+    assert.equal(error.message, 'OpenAI trả HTTP 401 khi phân tích.');
+    return true;
+  });
+  const broken = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async () => { throw new Error(SECRET); } });
+  await assert.rejects(broken.analyze(market()), error => {
+    assert.ok(error instanceof OpenAIAnalysisError);
+    assert.doesNotMatch(error.message, new RegExp(SECRET));
+    return true;
+  });
+});
+
+test('rejects a canceled review and stale candidate before any HTTP request', async () => {
+  let requests = 0;
+  const analyzer = new OpenAIAnalyzer({
+    apiKey: SECRET,
+    fetchImpl: async () => { requests += 1; return outcome('skip', 'Dữ liệu thiếu.'); },
+  });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(analyzer.analyze({ ...market(), signalAbort: controller.signal }), /Đã hủy/);
+  const stale = market();
+  stale.signal.candleTime -= M15_MS;
+  await assert.rejects(analyzer.analyze(stale), /Tín hiệu.*không hợp lệ/);
+  assert.equal(requests, 0);
+});

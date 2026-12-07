@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluate, H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+
+const CLOSE_TIME = H4_MS * 400;
+
+function candle(openTime, price) {
+  return { openTime, open: price, high: price + 1, low: price - 1, close: price };
+}
+
+function trend(interval, count, direction) {
+  return Array.from({ length: count }, (_, index) => (
+    candle(CLOSE_TIME - (count - index) * interval, 500 + direction * index)
+  ));
+}
+
+function pullback(direction, closeTime = CLOSE_TIME) {
+  const prices = [...Array(30).fill(100), 100 - direction * 2, 100 + direction * 2];
+  return prices.map((price, index) => (
+    candle(closeTime - (prices.length - index) * M15_MS, price)
+  ));
+}
+
+for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
+  test(`${side} uses the closed M15 crossing and skips unclosed H1 and H4`, () => {
+    const h4 = trend(H4_MS, 220, direction);
+    const h1 = trend(H1_MS, 100, direction);
+    const m15 = pullback(direction);
+    const signal = evaluate(h4, h1, m15);
+    assert.equal(signal.side, side);
+    assert.equal(signal.candleTime, CLOSE_TIME - M15_MS);
+    assert.ok(Math.abs(signal.stopDistance - 5.228061224489796) < 1e-12);
+    assert.equal(signal.takeDistance, signal.stopDistance * 1.5);
+
+    const oppositePrice = direction === 1 ? 300 : 800;
+    h4.push(candle(CLOSE_TIME, oppositePrice));
+    h1.push(candle(CLOSE_TIME, oppositePrice));
+    assert.deepEqual(evaluate(h4, h1, m15), signal);
+    assert.equal(evaluate(h4, h1, pullback(direction, CLOSE_TIME + M15_MS)).side, side);
+    const differentReward = evaluate(h4, h1, m15, 2);
+    assert.equal(differentReward.takeDistance, signal.stopDistance * 2);
+  });
+}
+
+test('disagreeing trends, stale H4, and missing M15 history suppress signals', () => {
+  const h4 = trend(H4_MS, 220, 1);
+  const h1 = trend(H1_MS, 100, 1);
+  const m15 = pullback(1);
+  assert.equal(evaluate(h4, trend(H1_MS, 100, -1), m15), null);
+  assert.equal(evaluate(h4.slice(0, -1), h1, m15), null);
+  assert.equal(evaluate(h4, h1, [...m15.slice(0, -2), m15.at(-1)]), null);
+});
+
+test('an M15 candle must cross the EMA and end at a timeframe boundary', () => {
+  const h4 = trend(H4_MS, 220, 1);
+  const h1 = trend(H1_MS, 100, 1);
+  const m15 = pullback(1);
+  m15[m15.length - 2] = candle(CLOSE_TIME - 2 * M15_MS, 102);
+  assert.equal(evaluate(h4, h1, m15), null);
+
+  const misaligned = pullback(1);
+  misaligned.at(-1).openTime += 1;
+  assert.equal(evaluate(h4, h1, misaligned), null);
+  assert.throws(() => evaluate(h4, h1, pullback(1), Infinity), RangeError);
+});

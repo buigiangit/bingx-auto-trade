@@ -1,0 +1,483 @@
+import { createHash } from 'node:crypto';
+
+import { StateFile } from './state.mjs';
+import { evaluate, M15_MS } from './strategy.mjs';
+
+const SWAP = '/openApi/swap/v2';
+const ORDER = `${SWAP}/trade/order`;
+const TICKER = '/openApi/swap/v1/ticker/price';
+const POSITION_MODE = '/openApi/swap/v1/positionSide/dual';
+const WORKING_TYPE = 'CONTRACT_PRICE';
+const SIGNAL_AGE_MS = 90_000;
+const QUOTE_AGE_MS = 5_000;
+const SCALE = 18;
+const UNIT = 10n ** BigInt(SCALE);
+const MAX_UNITS = 10n ** 20n * UNIT;
+const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
+
+function hash(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function clientId(symbol, candleTime) {
+  return `bingx-${hash(`${symbol}:${candleTime}`).slice(0, 32)}`;
+}
+
+function decimalUnits(value, rounding = 'exact') {
+  if ((typeof value !== 'number' && typeof value !== 'string') || String(value).length > 100) {
+    throw new Error('Giá hoặc khối lượng không hợp lệ.');
+  }
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i.exec(String(value));
+  if (!match) throw new Error('Giá hoặc khối lượng không hợp lệ.');
+  const [, sign, whole = '0', trailing, leading, exponent = '0'] = match;
+  const fraction = trailing ?? leading ?? '';
+  const shift = SCALE - fraction.length + Number(exponent);
+  if (!Number.isSafeInteger(shift) || Math.abs(shift) > 120) {
+    throw new Error('Giá hoặc khối lượng ngoài phạm vi.');
+  }
+  const digits = BigInt(whole + fraction);
+  const factor = 10n ** BigInt(Math.abs(shift));
+  const remainder = shift < 0 ? digits % factor : 0n;
+  if (remainder > 0n && rounding === 'exact') {
+    throw new Error('Giá hoặc khối lượng vượt 18 chữ số thập phân.');
+  }
+  let units = shift < 0 ? digits / factor : digits * factor;
+  if ((rounding === 'up' && remainder > 0n) || (rounding === 'nearest' && remainder * 2n >= factor)) units += 1n;
+  if (units > MAX_UNITS) throw new Error('Giá hoặc khối lượng ngoài phạm vi.');
+  return sign === '-' ? -units : units;
+}
+
+function precision(value) {
+  if (typeof value === 'string' && /^\d{1,2}$/.test(value)) value = Number(value);
+  if (!Number.isInteger(value) || value < 0 || value > SCALE) {
+    throw new Error('Quy cách làm tròn của hợp đồng BingX không hợp lệ.');
+  }
+  return value;
+}
+
+function positiveUnits(value, rounding) {
+  const units = decimalUnits(value, rounding);
+  if (units <= 0n) throw new Error('Giá và khối lượng phải dương.');
+  return units;
+}
+
+function fixedString(value, scale) {
+  if (scale === 0) return value.toString();
+  const digits = value.toString().padStart(scale + 1, '0');
+  return `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+}
+
+function abs(value) {
+  return value < 0n ? -value : value;
+}
+
+function payloadObject(value, wrapper) {
+  if (wrapper && value && Object.hasOwn(value, wrapper)) value = value[wrapper];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('BingX trả về đối tượng không hợp lệ.');
+  }
+  return value;
+}
+
+function rows(value, wrapper) {
+  if (wrapper && !Array.isArray(value)) value = payloadObject(value)[wrapper];
+  if (!Array.isArray(value)) throw new Error('BingX trả về danh sách không hợp lệ.');
+  return value.map((item) => payloadObject(item));
+}
+
+function trueFlag(value) {
+  return value === true || value === 'true';
+}
+
+function millis(value) {
+  if (typeof value === 'string' && /^\d{1,16}$/.test(value)) value = Number(value);
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Mốc thời gian BingX không hợp lệ.');
+  return value;
+}
+
+function currentQuote(now, timestamp) {
+  return now - timestamp >= -1000 && now - timestamp <= QUOTE_AGE_MS;
+}
+
+function currentSignal(now, candleTime) {
+  const age = now - candleTime - M15_MS;
+  return age >= 0 && age <= SIGNAL_AGE_MS;
+}
+
+function displayReason(reason) {
+  if (typeof reason !== 'string') return '';
+  return reason.slice(0, 240).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/gu, ' ').trim();
+}
+
+function orderIdentity(value) {
+  const id = value.orderID ?? value.orderId;
+  if (typeof id === 'number' && !Number.isSafeInteger(id)) return null;
+  return typeof id === 'number' || typeof id === 'string' ? String(id).match(/^[1-9]\d*$/)?.[0] : null;
+}
+
+function bracket(type, price) {
+  return `{"type":"${type}","stopPrice":${price},"workingType":"${WORKING_TYPE}"}`;
+}
+
+function orderParams(intent, symbol) {
+  return {
+    symbol,
+    clientOrderId: intent.clientId,
+    side: intent.side === 'LONG' ? 'BUY' : 'SELL',
+    positionSide: 'BOTH',
+    type: 'MARKET',
+    quantity: intent.quantity,
+    stopLoss: bracket('STOP_MARKET', intent.stop),
+    takeProfit: bracket('TAKE_PROFIT_MARKET', intent.target),
+  };
+}
+
+function plan(symbol, candle, signal, quote, notional, contract) {
+  const stopDistance = positiveUnits(signal.stopDistance, 'down');
+  const takeDistance = positiveUnits(signal.takeDistance, 'up');
+  if (abs(quote - positiveUnits(candle.close, 'nearest')) * 4n > stopDistance) {
+    throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
+  }
+
+  const quantityScale = precision(contract.quantityPrecision);
+  const quantityFactor = 10n ** BigInt(quantityScale);
+  const quantity = notional * quantityFactor / quote;
+  if (quantity * UNIT < positiveUnits(contract.tradeMinQuantity) * quantityFactor
+      || quantity * quote < positiveUnits(contract.tradeMinUSDT) * quantityFactor) {
+    throw new Error('Giá trị lệnh thấp hơn mức tối thiểu của hợp đồng BingX.');
+  }
+
+  const priceScale = precision(contract.pricePrecision);
+  const tick = 10n ** BigInt(SCALE - priceScale);
+  const long = signal.side === 'LONG';
+  const stop = long ? quote - stopDistance : quote + stopDistance;
+  const target = long ? quote + takeDistance : quote - takeDistance;
+  if (stop <= 0n || target <= 0n) throw new Error('Giá SL hoặc TP ngoài phạm vi.');
+  const rounding = long ? tick - 1n : 0n;
+  const stopTicks = (stop + rounding) / tick;
+  const targetTicks = (target + rounding) / tick;
+  const low = (long ? stopTicks : targetTicks) * tick;
+  const high = (long ? targetTicks : stopTicks) * tick;
+  if (!(low > 0n && low < quote && quote < high)) {
+    throw new Error('Không thể làm tròn SL và TP theo quy cách hợp đồng BingX.');
+  }
+  return {
+    state: 'awaiting',
+    candleTime: signal.candleTime,
+    clientId: clientId(symbol, signal.candleTime),
+    side: signal.side,
+    quantity: fixedString(quantity, quantityScale),
+    stop: fixedString(stopTicks, priceScale),
+    target: fixedString(targetTicks, priceScale),
+  };
+}
+
+function isProtective(order, intent, type, trigger) {
+  const closeSide = intent.side === 'LONG' ? 'SELL' : 'BUY';
+  const fullClose = trueFlag(order.closePosition);
+  if (order.type !== type || order.side !== closeSide || order.positionSide !== 'BOTH'
+      || order.workingType !== WORKING_TYPE || !['NEW', 'PENDING'].includes(order.status)
+      || !(trueFlag(order.reduceOnly) || fullClose) || decimalUnits(order.stopPrice) !== decimalUnits(trigger)
+      || decimalUnits(order.executedQty) !== 0n) return false;
+  const quantity = decimalUnits(order.origQty);
+  return quantity === decimalUnits(intent.quantity) || (fullClose && quantity === 0n);
+}
+
+function validateIntent(intent, symbol) {
+  if (intent === null) return;
+  if (!intent || !['awaiting', 'protected', 'complete'].includes(intent.state)
+      || !['LONG', 'SHORT'].includes(intent.side) || millis(intent.candleTime) !== intent.candleTime
+      || intent.clientId !== clientId(symbol, intent.candleTime)
+      || ![intent.quantity, intent.stop, intent.target].every((value) => /^\d+(?:\.\d+)?$/.test(value))) {
+    throw new Error('Tệp trạng thái lệnh BingX không hợp lệ.');
+  }
+  const stop = positiveUnits(intent.stop);
+  const target = positiveUnits(intent.target);
+  positiveUnits(intent.quantity);
+  if (intent.side === 'LONG' ? stop >= target : target >= stop) {
+    throw new Error('Tệp trạng thái SL và TP không hợp lệ.');
+  }
+}
+
+export class ExchangeTrader {
+  #store;
+  #state;
+  #busy = false;
+  #failed = false;
+  #closed = false;
+  #client;
+  #symbol;
+  #mode;
+  #notional;
+  #rewardRisk;
+  #maySubmit;
+  #entryFilter;
+  #reviewed;
+
+  constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true, entryFilter }) {
+    if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
+        || !Number.isFinite(rewardRisk) || rewardRisk <= 0
+        || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
+        || (entryFilter !== undefined && typeof entryFilter !== 'function')) {
+      throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
+    }
+    this.#client = client;
+    this.#symbol = symbol;
+    this.#mode = client.mode.toUpperCase();
+    this.#notional = positiveUnits(notional);
+    this.#rewardRisk = rewardRisk;
+    this.#maySubmit = maySubmit;
+    this.#entryFilter = entryFilter;
+    this.#store = new StateFile(statePath);
+
+    const metadata = { version: 1, mode: client.mode, symbol, accountHash: hash(accountIdentity) };
+    try {
+      const stored = this.#store.read();
+      if (stored === null) {
+        this.#state = { ...metadata, intent: null };
+        this.#store.write(this.#state);
+      } else {
+        if (Object.entries(metadata).some(([key, value]) => stored[key] !== value)) {
+          throw new Error('Tệp trạng thái thuộc chế độ, hợp đồng hoặc API key khác.');
+        }
+        validateIntent(stored.intent, symbol);
+        this.#state = stored;
+      }
+    } catch (error) {
+      this.#store.close();
+      throw error;
+    }
+  }
+
+  close() {
+    if (this.#busy) throw new Error('Chờ hoàn tất vòng xử lý trước khi đóng trạng thái lệnh.');
+    if (!this.#closed) this.#store.close();
+    this.#closed = true;
+  }
+
+  async cycle() {
+    if (this.#busy || this.#failed || this.#closed) throw new Error('Trạng thái lệnh hiện không khả dụng.');
+    this.#busy = true;
+    try {
+      return await this.#cycle();
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  #save(intent) {
+    const updated = { ...this.#state, intent };
+    try {
+      this.#store.write(updated);
+      this.#state = updated;
+    } catch (error) {
+      this.#failed = true;
+      throw error;
+    }
+  }
+
+  async #orders() {
+    const raw = await this.#client.signedGet(`${SWAP}/trade/openOrders`, { symbol: this.#symbol });
+    const orders = rows(raw, 'orders');
+    if (orders.some((order) => order.symbol !== this.#symbol)) {
+      throw new Error('Danh sách lệnh chứa mã hợp đồng không khớp.');
+    }
+    return orders;
+  }
+
+  async #positions() {
+    const raw = await this.#client.signedGet(`${SWAP}/user/positions`, { symbol: this.#symbol });
+    const positions = rows(raw, 'positions');
+    if (positions.some((position) => position.symbol !== this.#symbol)) {
+      throw new Error('Danh sách vị thế chứa mã hợp đồng không khớp.');
+    }
+    return positions.filter((position) => decimalUnits(position.positionAmt) !== 0n);
+  }
+
+  async #checkFlatAccount() {
+    const { dualSidePosition } = payloadObject(await this.#client.signedGet(POSITION_MODE));
+    if (dualSidePosition !== false && dualSidePosition !== 'false') {
+      throw new Error('Chế độ One-way chưa được xác nhận.');
+    }
+    if ((await this.#orders()).length || (await this.#positions()).length) {
+      throw new Error(`${this.#symbol} đang có vị thế hoặc lệnh mở.`);
+    }
+  }
+
+  async #contract() {
+    const raw = await this.#client.publicGet(`${SWAP}/quote/contracts`, { symbol: this.#symbol });
+    const matches = rows(raw).filter((item) => item.symbol === this.#symbol);
+    if (matches.length !== 1) throw new Error('Không xác nhận được quy cách hợp đồng BingX.');
+    const [contract] = matches;
+    if (contract.currency !== 'USDT' || ![1, '1'].includes(contract.status)
+        || !trueFlag(contract.apiStateOpen) || !trueFlag(contract.apiStateClose)) {
+      throw new Error('Chưa xác nhận hợp đồng đang mở và cho phép đóng vị thế qua API.');
+    }
+    return contract;
+  }
+
+  async #quote() {
+    const raw = await this.#client.publicGet(TICKER, { symbol: this.#symbol });
+    const matches = (Array.isArray(raw) ? rows(raw) : [payloadObject(raw)])
+      .filter((ticker) => ticker.symbol === this.#symbol);
+    if (matches.length !== 1) throw new Error('Không xác nhận được báo giá BingX.');
+    const [quote] = matches;
+    const timestamp = millis(quote.time);
+    if (!currentQuote(this.#client.now(), timestamp)) throw new Error('Báo giá BingX đã cũ.');
+    return { timestamp, price: positiveUnits(quote.price) };
+  }
+
+  async #reconcile(intent) {
+    try {
+      return await this.#verifyOrder(intent);
+    } catch (error) {
+      throw new Error(`Chưa đối soát được lệnh ${this.#mode} ${intent.clientId}. ${error.message}`);
+    }
+  }
+
+  async #verifyOrder(intent) {
+    const params = { symbol: this.#symbol, clientOrderId: intent.clientId };
+    const order = payloadObject(await this.#client.signedGet(ORDER, params), 'order');
+    const expected = orderParams(intent, this.#symbol);
+    const quantity = positiveUnits(intent.quantity);
+    if (['symbol', 'clientOrderId', 'side', 'positionSide', 'type'].some((field) => order[field] !== expected[field])
+        || decimalUnits(order.origQty) !== quantity) {
+      throw new Error('Chi tiết lệnh mở không khớp.');
+    }
+    const executed = decimalUnits(order.executedQty);
+    const orders = await this.#orders();
+    const positions = await this.#positions();
+    if (!orders.length && !positions.length) {
+      if (['CANCELLED', 'FAILED'].includes(order.status) && executed === 0n) {
+        this.#save({ ...intent, state: 'complete' });
+        return `Lệnh ${this.#mode} ${intent.clientId} kết thúc mà không khớp.`;
+      }
+      if (order.status === 'FILLED' && executed === quantity && intent.state === 'protected') {
+        this.#save({ ...intent, state: 'complete' });
+        return `Vị thế ${this.#mode} ${intent.clientId} đã đóng.`;
+      }
+    }
+
+    if (order.status !== 'FILLED' || executed !== quantity || positions.length !== 1) {
+      throw new Error('Chưa xác nhận lệnh khớp đủ và đúng một vị thế.');
+    }
+    const [position] = positions;
+    const fill = positiveUnits(order.avgPrice);
+    const stop = positiveUnits(intent.stop);
+    const target = positiveUnits(intent.target);
+    const protectedFill = intent.side === 'LONG' ? stop < fill && fill < target : target < fill && fill < stop;
+    if (position.positionSide !== intent.side || abs(decimalUnits(position.positionAmt)) !== executed
+        || positiveUnits(position.avgPrice) !== fill || !protectedFill) {
+      throw new Error('Vị thế hoặc giá khớp không khớp với lệnh đã lưu.');
+    }
+
+    const ids = orders.map(orderIdentity);
+    if (orders.length !== 2 || !ids.every(Boolean) || new Set(ids).size !== 2
+        || !orders.some((protective) => isProtective(protective, intent, 'STOP_MARKET', intent.stop))
+        || !orders.some((protective) => isProtective(protective, intent, 'TAKE_PROFIT_MARKET', intent.target))) {
+      throw new Error('Chưa xác nhận đủ SL và TP giảm vị thế.');
+    }
+    if (intent.state === 'awaiting') this.#save({ ...intent, state: 'protected' });
+    return `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`;
+  }
+
+  async #cycle() {
+    const previous = this.#state.intent;
+    if (previous && previous.state !== 'complete') return this.#reconcile(previous);
+
+    const snapshot = await this.#client.snapshot(this.#symbol);
+    const { h4, h1, m15 } = snapshot;
+    const signal = evaluate(h4, h1, m15, this.#rewardRisk);
+    if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
+    if (previous && signal.candleTime <= previous.candleTime) {
+      return `${this.#symbol} đã xử lý tín hiệu của nến này.`;
+    }
+    if (!currentSignal(this.#client.now(), signal.candleTime)) return `${this.#symbol} tín hiệu đã hết hạn.`;
+
+    await this.#checkFlatAccount();
+    const contract = await this.#contract();
+    const candle = m15.at(-1);
+    if (!this.#entryFilter) return this.#enter(signal, candle, contract);
+    if (!this.#maySubmit()) return 'Đã dừng trước khi kiểm tra tín hiệu bằng AI.';
+    if (!currentSignal(this.#client.now(), signal.candleTime)) return `${this.#symbol} tín hiệu đã hết hạn.`;
+
+    const review = await this.#reviewEntry(snapshot, signal);
+    if (!review.approved) return review.message;
+    try {
+      if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
+      if (!currentSignal(this.#client.now(), signal.candleTime)) {
+        return `${review.message} Tín hiệu đã hết hạn sau khi kiểm tra bằng AI.`;
+      }
+      await this.#checkFlatAccount();
+      return `${review.message} ${await this.#enter(signal, candle, contract)}`;
+    } catch (error) {
+      throw new Error(`${review.message} ${error.message}`, { cause: error });
+    }
+  }
+
+  async #reviewEntry(snapshot, signal) {
+    const candidate = { symbol: this.#symbol, snapshot, signal };
+    const fingerprint = hash(JSON.stringify(candidate));
+    if (this.#reviewed && signal.candleTime <= this.#reviewed.candleTime) {
+      if (this.#reviewed.fingerprint === fingerprint) return this.#reviewed;
+      return { approved: false, message: 'Tín hiệu đã thay đổi sau khi AI kiểm tra nến. Bỏ qua tín hiệu.' };
+    }
+
+    let approved = false;
+    let message = 'Bộ lọc AI trả quyết định không hợp lệ. Bỏ qua tín hiệu.';
+    try {
+      const result = await this.#entryFilter(structuredClone(candidate));
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        const reason = displayReason(result.reason);
+        if (reason && result.decision === 'approve') {
+          approved = true;
+          message = `AI chấp thuận tín hiệu. ${reason}`;
+        } else if (reason && result.decision === 'skip') {
+          message = `AI bỏ qua tín hiệu. ${reason}`;
+        }
+      }
+    } catch {
+      message = 'Bộ lọc AI gặp lỗi. Bỏ qua tín hiệu nến này.';
+    }
+    this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message };
+    return this.#reviewed;
+  }
+
+  async #enter(signal, candle, contract) {
+    // Keep the signing clock current before the final quote and submission checks.
+    await this.#client.syncClock();
+    const quote = await this.#quote();
+    const intent = plan(this.#symbol, candle, signal, quote.price, this.#notional, contract);
+    if (!this.#maySubmit()) return 'Đã dừng trước khi ghi nhận lệnh BingX.';
+    if (this.#entryFilter) {
+      const now = this.#client.now();
+      if (!currentSignal(now, signal.candleTime) || !currentQuote(now, quote.timestamp)) {
+        return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi ghi nhận lệnh.`;
+      }
+    }
+    this.#save(intent);
+
+    const now = this.#client.now();
+    if (!this.#maySubmit()) {
+      this.#save({ ...intent, state: 'complete' });
+      return 'Đã dừng trước khi gửi lệnh BingX.';
+    }
+    if (!currentSignal(now, signal.candleTime) || !currentQuote(now, quote.timestamp)) {
+      this.#save({ ...intent, state: 'complete' });
+      return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi gửi.`;
+    }
+
+    let submissionError;
+    try {
+      await this.#client.signedPost(ORDER, orderParams(intent, this.#symbol));
+    } catch (error) {
+      submissionError = error;
+    }
+    try {
+      return await this.#reconcile(intent);
+    } catch (error) {
+      if (!submissionError) throw error;
+      throw new Error(`${error.message} Phản hồi gửi lệnh ${this.#mode}: ${submissionError.message}`);
+    }
+  }
+}

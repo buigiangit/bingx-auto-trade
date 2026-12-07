@@ -1,0 +1,277 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { ExchangeTrader } from '../src/exchange.mjs';
+import { StateFile } from '../src/state.mjs';
+import { H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+
+const CLOSE_TIME = 400 * H4_MS;
+const SYMBOL = 'BTC-USDT';
+
+function candle(openTime, price) {
+  return { openTime, open: price, low: price - 1, high: price + 1, close: price };
+}
+
+function candles(interval, prices, closeTime = CLOSE_TIME) {
+  const boundary = Math.floor(closeTime / interval) * interval;
+  return prices.map((price, index) => candle(boundary - (prices.length - index) * interval, price));
+}
+
+function snapshot(direction, closeTime = CLOSE_TIME) {
+  return {
+    h4: candles(H4_MS, Array.from({ length: 220 }, (_, index) => 500 + direction * index), closeTime),
+    h1: candles(H1_MS, Array.from({ length: 100 }, (_, index) => 500 + direction * index), closeTime),
+    m15: candles(M15_MS, [...Array(30).fill(100), 100 - direction * 2, 100 + direction * 2], closeTime),
+  };
+}
+
+function makeExchange(t, { mode = 'vst', side = 'LONG', ...options } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'bingx-exchange-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const statePath = join(directory, 'state.json');
+  const direction = side === 'LONG' ? 1 : -1;
+  const client = {
+    mode,
+    time: CLOSE_TIME + 2_000,
+    quotePrice: 100 + direction * 2,
+    quoteAge: 1_000,
+    quoteCalls: 0,
+    orders: [],
+    positions: [],
+    submissions: [],
+    order: null,
+    timeout: false,
+    now() { return this.time; },
+    async syncClock() {},
+    async snapshot() { return snapshot(direction); },
+    async publicGet(path) {
+      if (path.endsWith('/ticker/price')) {
+        this.quoteCalls += 1;
+        return { symbol: SYMBOL, price: String(this.quotePrice), time: this.time - this.quoteAge };
+      }
+      assert.match(path, /\/quote\/contracts$/);
+      return [{
+        symbol: SYMBOL, currency: 'USDT', status: 1, apiStateOpen: 'true', apiStateClose: 'true',
+        quantityPrecision: 4, pricePrecision: 1, tradeMinQuantity: 0.0001, tradeMinUSDT: 2,
+      }];
+    },
+    async signedGet(path) {
+      if (path.endsWith('/positionSide/dual')) return { dualSidePosition: 'false' };
+      if (path.endsWith('/openOrders')) return { orders: this.orders };
+      if (path.endsWith('/positions')) return this.positions;
+      assert.match(path, /\/trade\/order$/);
+      if (!this.order) throw new Error('order unknown');
+      return { order: this.order };
+    },
+    async signedPost(path, params) {
+      assert.match(path, /\/trade\/order$/);
+      assert.equal(StateFile.read(statePath).intent.state, 'awaiting');
+      assert.equal(StateFile.read(statePath).intent.clientId, params.clientOrderId);
+      this.submissions.push(params);
+      if (this.timeout) throw new Error('write timeout');
+      this.fill();
+    },
+    fill() {
+      const params = this.submissions.at(-1);
+      const fillPrice = String(this.quotePrice);
+      this.order = {
+        ...params, status: 'FILLED', origQty: params.quantity, executedQty: params.quantity, avgPrice: fillPrice,
+      };
+      const exitSide = side === 'LONG' ? 'SELL' : 'BUY';
+      const common = {
+        symbol: SYMBOL, side: exitSide, positionSide: 'BOTH', workingType: 'CONTRACT_PRICE',
+        status: 'NEW', executedQty: '0',
+      };
+      this.orders = [
+        { ...common, orderId: '846609596284801024', type: 'STOP_MARKET', reduceOnly: true,
+          stopPrice: JSON.parse(params.stopLoss).stopPrice, origQty: params.quantity },
+        { ...common, orderId: '846609596284801025', type: 'TAKE_PROFIT_MARKET', closePosition: 'true',
+          stopPrice: JSON.parse(params.takeProfit).stopPrice, origQty: '0' },
+      ];
+      this.positions = [{ symbol: SYMBOL, positionSide: side, positionAmt: params.quantity, avgPrice: fillPrice }];
+    },
+  };
+  const create = () => new ExchangeTrader({
+    statePath, symbol: SYMBOL, notional: '25', rewardRisk: 1.5, client, accountIdentity: 'mock-key', ...options,
+  });
+  return { create, client, state: () => StateFile.read(statePath) };
+}
+
+test('VST persists a unique LONG intent before POST and verifies exact native protection', async (t) => {
+  const { create, client, state } = makeExchange(t);
+  const trader = create();
+  try {
+    assert.throws(create, /đang khóa/);
+    assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+    const [params] = client.submissions;
+    assert.equal(params.quantity, '0.2450');
+    assert.deepEqual(JSON.parse(params.stopLoss), {
+      type: 'STOP_MARKET', stopPrice: 96.8, workingType: 'CONTRACT_PRICE',
+    });
+    assert.equal(JSON.parse(params.takeProfit).stopPrice, 109.9);
+    assert.equal(state().intent.state, 'protected');
+
+    client.orders = [];
+    client.positions = [];
+    assert.match(await trader.cycle(), /đã đóng/);
+    assert.match(await trader.cycle(), /đã xử lý tín hiệu/);
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+});
+
+test('LIVE mock retains uncertain SHORT writes across restarts and never resubmits', async (t) => {
+  const { create, client, state } = makeExchange(t, { mode: 'live', side: 'SHORT' });
+  client.timeout = true;
+  const first = create();
+  try {
+    await assert.rejects(first.cycle(), /order unknown.*write timeout/);
+    assert.equal(state().intent.state, 'awaiting');
+  } finally {
+    first.close();
+  }
+
+  const trader = create();
+  try {
+    await assert.rejects(trader.cycle(), /order unknown/);
+    assert.equal(client.submissions.length, 1);
+    client.fill();
+    delete client.orders[0].reduceOnly;
+    await assert.rejects(trader.cycle(), /Chưa xác nhận đủ SL và TP/);
+    assert.equal(state().intent.state, 'awaiting');
+    client.orders[0].reduceOnly = 'true';
+    client.orders[0].origQty = '0';
+    await assert.rejects(trader.cycle(), /Chưa xác nhận đủ SL và TP/);
+    client.orders[0].origQty = client.submissions[0].quantity;
+    assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+    assert.equal(state().intent.stop, '103.2');
+    assert.equal(state().intent.target, '90.1');
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+});
+
+test('stale quotes and a shutdown after reservation produce no POST', async (t) => {
+  let checks = 0;
+  const { create, client, state } = makeExchange(t, { maySubmit: () => ++checks === 1 });
+  const trader = create();
+  try {
+    client.quoteAge = 5_001;
+    await assert.rejects(trader.cycle(), /Báo giá BingX đã cũ/);
+    assert.equal(state().intent, null);
+    client.quoteAge = 1_000;
+    assert.match(await trader.cycle(), /Đã dừng trước khi gửi lệnh/);
+    assert.equal(state().intent.state, 'complete');
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('AI preflight approval is tied to the candidate and reused after a transient quote error', async (t) => {
+  let calls = 0;
+  const { create, client, state } = makeExchange(t, {
+    async entryFilter(candidate) {
+      calls += 1;
+      assert.equal(candidate.symbol, SYMBOL);
+      assert.equal(candidate.signal.side, 'LONG');
+      assert.equal(candidate.signal.candleTime, CLOSE_TIME - M15_MS);
+      assert.equal(client.quoteCalls, 0);
+      assert.equal(state().intent, null);
+      candidate.signal.side = 'SHORT';
+      candidate.snapshot.m15.at(-1).close = 0;
+      return { decision: 'approve', reason: 'Xu hướng đồng thuận.\n\u001b[0m' };
+    },
+  });
+  const trader = create();
+  try {
+    client.positions = [{ symbol: SYMBOL, positionAmt: '0.1' }];
+    await assert.rejects(trader.cycle(), /đang có vị thế/);
+    assert.equal(calls, 0);
+    client.positions = [];
+    client.quoteAge = 5_001;
+    await assert.rejects(trader.cycle(), /AI chấp thuận tín hiệu.*Báo giá BingX đã cũ/);
+    client.snapshot = async () => {
+      const revised = snapshot(1);
+      revised.m15.at(-1).high += 0.1;
+      return revised;
+    };
+    assert.match(await trader.cycle(), /Tín hiệu đã thay đổi sau khi AI kiểm tra/);
+    assert.equal(client.quoteCalls, 1);
+    assert.equal(calls, 1);
+    client.snapshot = async () => snapshot(1);
+    client.quoteAge = 1_000;
+    const result = await trader.cycle();
+    assert.match(result, /AI chấp thuận tín hiệu.*đã xác nhận SL\/TP/);
+    assert.doesNotMatch(result, /[\n\u001b]/);
+    assert.equal(client.submissions[0].side, 'BUY');
+    assert.equal(client.submissions[0].quantity, '0.2450');
+    assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+    assert.equal(calls, 1);
+  } finally {
+    trader.close();
+  }
+});
+
+test('AI rejections, invalid verdicts, and provider errors block entries for the candle', async (t) => {
+  const outcomes = [
+    [{ decision: 'skip', reason: 'Tín hiệu yếu.\u2028Kiểm tra lại.' }, /AI bỏ qua tín hiệu.*Kiểm tra lại/],
+    [{ decision: 'approve', reason: '  ' }, /quyết định không hợp lệ/],
+    [new Error('raw provider secret\ninjected line'), /Bộ lọc AI gặp lỗi/],
+  ];
+  let calls = 0;
+  const { create, client, state } = makeExchange(t, {
+    async entryFilter() {
+      const [outcome] = outcomes[calls++];
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    },
+  });
+  const trader = create();
+  try {
+    for (const [index, [, expected]] of outcomes.entries()) {
+      const closeTime = CLOSE_TIME + index * M15_MS;
+      client.time = closeTime + 2_000;
+      client.snapshot = async () => snapshot(1, closeTime);
+      const result = await trader.cycle();
+      assert.match(result, expected);
+      assert.doesNotMatch(result, /secret|\n|\u2028/);
+      assert.equal(await trader.cycle(), result);
+      assert.equal(calls, index + 1);
+      assert.equal(state().intent, null);
+    }
+    assert.equal(client.quoteCalls, 0);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('AI approval cannot bypass signal expiry or a position opened during review', async (t) => {
+  let calls = 0;
+  const { create, client, state } = makeExchange(t, {
+    async entryFilter() {
+      if (++calls === 1) client.time = CLOSE_TIME + 90_001;
+      else client.positions = [{ symbol: SYMBOL, positionAmt: '0.1' }];
+      return { decision: 'approve', reason: 'Đủ điều kiện.' };
+    },
+  });
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /tín hiệu đã hết hạn sau khi kiểm tra bằng AI/i);
+    client.time = CLOSE_TIME + M15_MS + 2_000;
+    client.snapshot = async () => snapshot(1, CLOSE_TIME + M15_MS);
+    await assert.rejects(trader.cycle(), /đang có vị thế/);
+    assert.equal(calls, 2);
+    assert.equal(state().intent, null);
+    assert.equal(client.quoteCalls, 0);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});

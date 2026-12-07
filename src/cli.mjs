@@ -1,0 +1,229 @@
+import { resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { DEFAULT_OPENAI_MODEL, OpenAIAnalyzer } from './ai.mjs';
+import { BingXClient } from './bingx.mjs';
+import { ExchangeTrader } from './exchange.mjs';
+import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
+import { evaluate } from './strategy.mjs';
+
+const HELP = `Bot BingX USDT-M H4/H1/M15
+  paper  [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
+         [--equity 1000] [--risk-percent 0.5] [--max-notional-multiple 1]
+         [--fee-bps 5] [--slippage-bps 2] [--reward-risk 1.5] [--poll-seconds 30]
+  status [--symbol BTC-USDT] [--state PATH]
+  check  --mode vst|live [--symbol BTC-USDT]
+  analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
+  vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
+         [--reward-risk 1.5] [--poll-seconds 30]
+  live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
+         [--once] [--reward-risk 1.5] [--poll-seconds 30]
+
+Các lệnh check, vst và live dùng BINGX_API_KEY và BINGX_API_SECRET.
+Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
+`;
+
+const STATE_OPTIONS = { symbol: { type: 'string' }, state: { type: 'string' } };
+const RUN_OPTIONS = {
+  ...STATE_OPTIONS,
+  once: { type: 'boolean' },
+  ai: { type: 'boolean' },
+  'reward-risk': { type: 'string' },
+  'poll-seconds': { type: 'string' },
+};
+const EXCHANGE_OPTIONS = { ...RUN_OPTIONS, notional: { type: 'string' } };
+const OPTIONS = {
+  paper: {
+    ...RUN_OPTIONS,
+    equity: { type: 'string' },
+    'risk-percent': { type: 'string' },
+    'max-notional-multiple': { type: 'string' },
+    'fee-bps': { type: 'string' },
+    'slippage-bps': { type: 'string' },
+  },
+  status: STATE_OPTIONS,
+  check: { symbol: { type: 'string' }, mode: { type: 'string' } },
+  analyze: {
+    symbol: { type: 'string' }, mode: { type: 'string' }, 'reward-risk': { type: 'string' },
+  },
+  vst: EXCHANGE_OPTIONS,
+  live: { ...EXCHANGE_OPTIONS, 'confirm-live-orders': { type: 'boolean' } },
+};
+
+function decimal(raw, name, { min = 0, max = 1e12, exclusiveMin = false } = {}) {
+  if (!/^\d{1,13}(?:\.\d{1,16})?$/.test(raw ?? '')) {
+    throw new Error(`--${name} cần là số thập phân, ví dụ 25 hoặc 1.5.`);
+  }
+  const value = Number(raw);
+  if (value < min || (exclusiveMin && value === min) || value > max) {
+    throw new Error(`--${name} nằm ngoài phạm vi hỗ trợ.`);
+  }
+  return value;
+}
+
+function credentials(env) {
+  const { BINGX_API_KEY: apiKey, BINGX_API_SECRET: secret } = env;
+  if (!/^[!-~]+$/.test(apiKey ?? '') || !/^[!-~]+$/.test(secret ?? '')) {
+    throw new Error('Thiết lập BINGX_API_KEY và BINGX_API_SECRET trên máy chạy bot.');
+  }
+  return { apiKey, secret };
+}
+
+function openAI(env) {
+  const apiKey = env.OPENAI_API_KEY;
+  if (typeof apiKey !== 'string' || !/^[!-~]+$/.test(apiKey)) {
+    throw new Error('Thiết lập OPENAI_API_KEY trong .env hoặc biến môi trường.');
+  }
+  const model = env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL;
+  return { model, analyzer: new OpenAIAnalyzer({ apiKey, model }) };
+}
+
+function rows(payload, wrapper) {
+  const value = Array.isArray(payload) ? payload : payload?.[wrapper];
+  if (!Array.isArray(value)) throw new Error(`BingX trả danh sách ${wrapper} không hợp lệ.`);
+  return value;
+}
+
+async function checkAccount(symbol, mode, env, out) {
+  if (!['vst', 'live'].includes(mode)) throw new Error('Dùng --mode vst hoặc --mode live.');
+  const client = new BingXClient({ mode, ...credentials(env) });
+  const positionMode = await client.signedGet('/openApi/swap/v1/positionSide/dual');
+  const dual = positionMode?.dualSidePosition;
+  if (![true, false, 'true', 'false'].includes(dual)) {
+    throw new Error('BingX trả chế độ vị thế không hợp lệ.');
+  }
+  const orders = rows(await client.signedGet('/openApi/swap/v2/trade/openOrders', { symbol }), 'orders');
+  const positions = rows(await client.signedGet('/openApi/swap/v2/user/positions', { symbol }), 'positions');
+  if (orders.some(order => order?.symbol !== symbol)) {
+    throw new Error('BingX trả lệnh không khớp hợp đồng.');
+  }
+  let openPositions = 0;
+  for (const position of positions) {
+    if (position?.symbol !== symbol || !/^-?\d+(?:\.\d+)?$/.test(String(position.positionAmt))) {
+      throw new Error('BingX trả vị thế không hợp lệ.');
+    }
+    if (Number(position.positionAmt) !== 0) openPositions++;
+  }
+  out(JSON.stringify({ mode, symbol, oneWay: dual === false || dual === 'false', openOrders: orders.length, openPositions }));
+}
+
+function paperConfig(values) {
+  const config = { ...DEFAULT_PAPER_CONFIG };
+  if (values.equity !== undefined) config.initialEquity = decimal(values.equity, 'equity', { exclusiveMin: true });
+  if (values['risk-percent'] !== undefined) {
+    config.riskFraction = decimal(values['risk-percent'], 'risk-percent', { exclusiveMin: true, max: 100 }) / 100;
+  }
+  if (values['max-notional-multiple'] !== undefined) {
+    config.maxNotionalMultiple = decimal(values['max-notional-multiple'], 'max-notional-multiple', { exclusiveMin: true });
+  }
+  if (values['fee-bps'] !== undefined) config.feeBps = decimal(values['fee-bps'], 'fee-bps', { max: 9999 });
+  if (values['slippage-bps'] !== undefined) {
+    config.slippageBps = decimal(values['slippage-bps'], 'slippage-bps', { max: 9999 });
+  }
+  return config;
+}
+
+export async function run(args, {
+  env = process.env, out = console.log, err = console.error, signal = new AbortController().signal,
+} = {}) {
+  const [command, ...rest] = args;
+  if (!command || ['help', '--help', '-h'].includes(command) || (rest.length === 1 && rest[0] === '--help')) {
+    out(HELP);
+    return 0;
+  }
+
+  let trader;
+  try {
+    if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
+    const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
+    if (new Set(tokens.map(t => t.name)).size !== tokens.length) throw new Error('Tham số bị lặp.');
+    const symbol = (values.symbol ?? 'BTC-USDT').trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,30}-USDT$/.test(symbol)) throw new Error('--symbol cần có dạng BTC-USDT.');
+    const statePath = values.state ?? `.state/bingx-${command === 'status' ? 'paper' : command}-${symbol}.json`;
+    if (command === 'status') {
+      out(JSON.stringify(PaperTrader.readStatus(statePath, symbol)));
+      return 0;
+    }
+    if (command === 'check') {
+      await checkAccount(symbol, values.mode, env, out);
+      return 0;
+    }
+    if (command === 'live' && values['confirm-live-orders'] !== true) {
+      throw new Error('Chế độ live cần --confirm-live-orders.');
+    }
+    const rewardRisk = decimal(values['reward-risk'] ?? '1.5', 'reward-risk', { exclusiveMin: true });
+    if (command === 'analyze') {
+      const mode = values.mode ?? 'live';
+      if (!['vst', 'live'].includes(mode)) throw new Error('Dùng --mode vst hoặc --mode live.');
+      const { model, analyzer } = openAI(env);
+      const client = new BingXClient({ mode });
+      const snapshot = await client.snapshot(symbol);
+      const candidate = evaluate(snapshot.h4, snapshot.h1, snapshot.m15, rewardRisk);
+      const result = await analyzer.analyze({ symbol, snapshot, signal: candidate, signalAbort: signal });
+      out(JSON.stringify({ symbol, mode, model, candidate, ...result }));
+      return 0;
+    }
+    const pollSeconds = decimal(values['poll-seconds'] ?? '30', 'poll-seconds', { min: 10, max: 60 });
+    if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
+
+    const log = message => err(`${new Date().toISOString()} ${message}`);
+    const ai = values.ai ? openAI(env) : null;
+    const entryFilter = ai ? context => ai.analyzer.analyze({ ...context, signalAbort: signal }) : undefined;
+    let cycle;
+    if (command === 'paper') {
+      const client = new BingXClient({ mode: 'paper' });
+      trader = new PaperTrader({ statePath, symbol, rewardRisk, config: paperConfig(values) });
+      cycle = async () => {
+        const snapshot = await client.snapshot(symbol);
+        const events = entryFilter ? await trader.advanceWithAI(snapshot, entryFilter) : trader.advance(snapshot);
+        for (const event of events) out(JSON.stringify(event));
+        if (values.once) out(JSON.stringify(trader.status()));
+      };
+    } else {
+      decimal(values.notional, 'notional', { exclusiveMin: true });
+      const creds = credentials(env);
+      const client = new BingXClient({ mode: command, ...creds });
+      trader = new ExchangeTrader({
+        statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
+        notional: values.notional, entryFilter, maySubmit: () => !signal.aborted,
+      });
+      cycle = async () => log(await trader.cycle());
+    }
+
+    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''} · ${statePath}`);
+    while (!signal.aborted) {
+      try {
+        await cycle();
+        if (values.once) return 0;
+      } catch (error) {
+        log(error.message);
+        if (values.once) return 1;
+      }
+      await pause(pollSeconds * 1_000, undefined, { signal });
+    }
+    return 0;
+  } catch (error) {
+    if (signal.aborted) return 0;
+    err(error.message);
+    return 1;
+  } finally {
+    if (trader) await trader.close();
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const shutdown = new AbortController();
+  const stop = () => shutdown.abort();
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  try {
+    process.exitCode = await run(process.argv.slice(2), { signal: shutdown.signal });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+}

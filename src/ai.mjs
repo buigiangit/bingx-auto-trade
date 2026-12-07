@@ -1,0 +1,203 @@
+import { H1_MS, H4_MS, M15_MS } from './strategy.mjs';
+
+export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
+
+const RESPONSES_URL = 'https://api.openai.com/v1/responses';
+const TIMEOUT_MS = 20_000;
+const MAX_RESPONSE_BYTES = 65_536;
+const MAX_REASON_CHARS = 400;
+const FORMAT = {
+  type: 'json_schema',
+  name: 'bingx_trade_review',
+  strict: true,
+  schema: {
+    type: 'object',
+    properties: {
+      decision: { type: 'string', enum: ['approve', 'skip'] },
+      reason: { type: 'string' },
+    },
+    required: ['decision', 'reason'],
+    additionalProperties: false,
+  },
+};
+const INSTRUCTIONS = [
+  'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên các nến đã đóng được cung cấp.',
+  'Các nến H4, H1 và M15 được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
+  'Nếu có candidate, nó đã qua bộ lọc EMA50/200 trên H4 và EMA20/50 trên H1. Đoạn nến rút gọn chỉ dùng để rà soát hành vi giá gần đây. Không tính lại các EMA dài kỳ từ đoạn này.',
+  'Chỉ chọn approve nếu có candidate, diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu, M15 thể hiện nhịp hồi phù hợp và dữ liệu đủ rõ.',
+  'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
+  'Nếu candidate là null, chọn skip và tóm tắt trạng thái các khung mà dữ liệu hỗ trợ.',
+  'Dùng dữ liệu trong yêu cầu, giữ nguyên chiều, khoảng SL và khoảng TP của tín hiệu, và không đề xuất khối lượng.',
+  'Viết lý do bằng tiếng Việt, tối đa 300 ký tự. Tránh dự đoán chắc chắn về giá hoặc lợi nhuận.',
+].join(' ');
+
+export class OpenAIAnalysisError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'OpenAIAnalysisError';
+  }
+}
+
+function candleRows(candles, count, interval, decisionTime) {
+  if (!Array.isArray(candles) || candles.length === 0) {
+    throw new OpenAIAnalysisError('Thiếu nến đã đóng để phân tích AI.');
+  }
+  let previousTime = 0;
+  return candles.slice(-count).map(candle => {
+    const { openTime, open, high, low, close } = candle ?? {};
+    if (!Number.isSafeInteger(openTime) || openTime <= previousTime
+        || openTime % interval !== 0 || openTime + interval > decisionTime
+        || ![open, high, low, close].every(value => Number.isFinite(value) && value > 0)
+        || low > Math.min(open, close) || high < Math.max(open, close)) {
+      throw new OpenAIAnalysisError('Dữ liệu nến gửi phân tích AI không hợp lệ.');
+    }
+    previousTime = openTime;
+    return [openTime, open, high, low, close];
+  });
+}
+
+function marketInput(symbol, snapshot, signal) {
+  if (typeof symbol !== 'string' || !/^[A-Z0-9]{1,30}-USDT$/.test(symbol)) {
+    throw new OpenAIAnalysisError('Mã hợp đồng gửi phân tích AI không hợp lệ.');
+  }
+  const latest = Array.isArray(snapshot?.m15) ? snapshot.m15.at(-1)?.openTime : null;
+  if (!Number.isSafeInteger(latest) || latest <= 0 || !Number.isSafeInteger(latest + M15_MS)) {
+    throw new OpenAIAnalysisError('Thiếu thời điểm nến M15 đã đóng để phân tích AI.');
+  }
+  let candidate = null;
+  if (signal != null) {
+    const { side, candleTime, stopDistance, takeDistance } = signal;
+    if (!['LONG', 'SHORT'].includes(side) || candleTime !== latest
+        || ![stopDistance, takeDistance].every(value => Number.isFinite(value) && value > 0)) {
+      throw new OpenAIAnalysisError('Tín hiệu gửi phân tích AI không hợp lệ.');
+    }
+    candidate = { side, candleTime, stopDistance, takeDistance };
+  }
+  const decisionTime = latest + M15_MS;
+  return {
+    symbol,
+    candles: {
+      h4: candleRows(snapshot.h4, 12, H4_MS, decisionTime),
+      h1: candleRows(snapshot.h1, 18, H1_MS, decisionTime),
+      m15: candleRows(snapshot.m15, 24, M15_MS, decisionTime),
+    },
+    candidate,
+  };
+}
+
+async function readResponse(response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new OpenAIAnalysisError('OpenAI không trả nội dung phân tích.');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0;
+  let json = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new OpenAIAnalysisError('Phản hồi phân tích OpenAI vượt giới hạn dữ liệu.');
+      }
+      json += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(json + decoder.decode());
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function readDecision(response) {
+  if (response?.status !== 'completed' || response.error != null || response.incomplete_details != null
+      || !Array.isArray(response.output)) {
+    throw new OpenAIAnalysisError('OpenAI chưa hoàn tất phân tích.');
+  }
+  const answers = response.output.filter(item => item?.type === 'message');
+  const answer = answers[0];
+  if (answers.length !== 1 || answer.role !== 'assistant' || answer.status !== 'completed'
+      || !Array.isArray(answer.content)) {
+    throw new OpenAIAnalysisError('OpenAI trả cấu trúc phân tích không hợp lệ.');
+  }
+  if (answer.content.some(part => part?.type === 'refusal')) {
+    throw new OpenAIAnalysisError('OpenAI từ chối phân tích.');
+  }
+  if (answer.content.length !== 1 || answer.content[0]?.type !== 'output_text'
+      || typeof answer.content[0].text !== 'string') {
+    throw new OpenAIAnalysisError('OpenAI không trả quyết định phân tích hợp lệ.');
+  }
+  const decision = JSON.parse(answer.content[0].text);
+  if (decision == null || Object.keys(decision).length !== 2
+      || !['approve', 'skip'].includes(decision.decision) || typeof decision.reason !== 'string') {
+    throw new OpenAIAnalysisError('OpenAI trả quyết định phân tích sai định dạng.');
+  }
+  const reason = decision.reason.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim();
+  if (!reason || reason.length > MAX_REASON_CHARS) {
+    throw new OpenAIAnalysisError('OpenAI trả lý do phân tích không hợp lệ.');
+  }
+  return { decision: decision.decision, reason };
+}
+
+export class OpenAIAnalyzer {
+  #apiKey;
+  #model;
+  #fetch;
+
+  constructor({ apiKey, model = DEFAULT_OPENAI_MODEL, fetchImpl = globalThis.fetch } = {}) {
+    if (typeof apiKey !== 'string' || !apiKey.trim() || /\s/.test(apiKey.trim())) {
+      throw new OpenAIAnalysisError('Cần cấu hình OPENAI_API_KEY để phân tích AI.');
+    }
+    if (typeof model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/.test(model)
+        || typeof fetchImpl !== 'function') {
+      throw new OpenAIAnalysisError('Cấu hình mô hình OpenAI không hợp lệ.');
+    }
+    this.#apiKey = apiKey.trim();
+    this.#model = model;
+    this.#fetch = fetchImpl;
+  }
+
+  async analyze({ symbol, snapshot, signal, signalAbort } = {}) {
+    const input = marketInput(symbol, snapshot, signal);
+    const body = {
+      model: this.#model,
+      instructions: INSTRUCTIONS,
+      input: JSON.stringify(input),
+      store: false,
+      max_output_tokens: 300,
+      text: { format: FORMAT },
+    };
+    if (this.#model === DEFAULT_OPENAI_MODEL) body.reasoning = { effort: 'none' };
+    const timeout = AbortSignal.timeout(TIMEOUT_MS);
+    const requestSignal = signalAbort ? AbortSignal.any([timeout, signalAbort]) : timeout;
+    try {
+      requestSignal.throwIfAborted();
+      const response = await this.#fetch(RESPONSES_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + this.#apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal: requestSignal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new OpenAIAnalysisError('OpenAI trả HTTP ' + response.status + ' khi phân tích.');
+      }
+      const decision = readDecision(await readResponse(response));
+      requestSignal.throwIfAborted();
+      if (input.candidate === null && decision.decision === 'approve') {
+        return { decision: 'skip', reason: 'Chiến lược H4/H1/M15 chưa phát hiện tín hiệu.' };
+      }
+      return decision;
+    } catch (error) {
+      if (requestSignal.aborted) {
+        throw new OpenAIAnalysisError(timeout.aborted
+          ? 'Quá thời gian chờ phân tích OpenAI.' : 'Đã hủy phân tích OpenAI.');
+      }
+      if (error instanceof OpenAIAnalysisError) throw error;
+      throw new OpenAIAnalysisError('Không nhận được phân tích hợp lệ từ OpenAI.');
+    }
+  }
+}
