@@ -1,4 +1,4 @@
-import { H1_MS, H4_MS, M15_MS } from './strategy.mjs';
+import { H1_MS, H4_MS, M5_MS, M15_MS } from './strategy.mjs';
 
 export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
 
@@ -21,10 +21,12 @@ const FORMAT = {
   },
 };
 const INSTRUCTIONS = [
-  'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên các nến đã đóng được cung cấp.',
-  'Các nến H4, H1 và M15 được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
+  'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên dữ liệu được cung cấp.',
+  'Các nến đã đóng được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
   'Nếu có candidate, nó đã qua bộ lọc EMA50/200 trên H4 và EMA20/50 trên H1. Đoạn nến rút gọn chỉ dùng để rà soát hành vi giá gần đây. Không tính lại các EMA dài kỳ từ đoạn này.',
-  'Chỉ chọn approve nếu có candidate, diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu, M15 thể hiện nhịp hồi phù hợp và dữ liệu đủ rõ.',
+  'Chỉ chọn approve nếu có candidate, diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu và dữ liệu đủ rõ.',
+  'Nếu candidate có timeframe M5, M15 đã đóng dùng để lọc hướng. M5 đã đóng và referencePrice lúc observedAt dùng để rà soát nhịp hồi đang diễn ra. ReferencePrice là báo giá trong nến M5 chưa đóng, không phải giá đóng nến.',
+  'Nếu candidate không có timeframe M5, dùng M15 đã đóng để rà soát nhịp hồi.',
   'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
   'Nếu candidate là null, chọn skip và tóm tắt trạng thái các khung mà dữ liệu hỗ trợ.',
   'Dùng dữ liệu trong yêu cầu, giữ nguyên chiều, khoảng SL và khoảng TP của tín hiệu, và không đề xuất khối lượng.',
@@ -65,21 +67,37 @@ function marketInput(symbol, snapshot, signal) {
     throw new OpenAIAnalysisError('Thiếu thời điểm nến M15 đã đóng để phân tích AI.');
   }
   let candidate = null;
+  let decisionTime = latest + M15_MS;
+  let m5;
   if (signal != null) {
     const { side, candleTime, stopDistance, takeDistance } = signal;
-    if (!['LONG', 'SHORT'].includes(side) || candleTime !== latest
+    if (!['LONG', 'SHORT'].includes(side)
         || ![stopDistance, takeDistance].every(value => Number.isFinite(value) && value > 0)) {
       throw new OpenAIAnalysisError('Tín hiệu gửi phân tích AI không hợp lệ.');
     }
     candidate = { side, candleTime, stopDistance, takeDistance };
+    if (signal.observedAt !== undefined) {
+      const { observedAt, referencePrice } = signal;
+      if (!Number.isSafeInteger(observedAt) || observedAt < decisionTime
+          || candleTime !== observedAt - observedAt % M5_MS
+          || snapshot.m5?.at(-1)?.openTime !== candleTime - M5_MS
+          || !Number.isFinite(referencePrice) || referencePrice <= 0) {
+        throw new OpenAIAnalysisError('Tín hiệu M5 gửi phân tích AI không hợp lệ.');
+      }
+      decisionTime = observedAt;
+      m5 = candleRows(snapshot.m5, 24, M5_MS, decisionTime);
+      Object.assign(candidate, { timeframe: 'M5', observedAt, referencePrice });
+    } else if (candleTime !== latest) {
+      throw new OpenAIAnalysisError('Tín hiệu gửi phân tích AI không hợp lệ.');
+    }
   }
-  const decisionTime = latest + M15_MS;
   return {
     symbol,
     candles: {
       h4: candleRows(snapshot.h4, 12, H4_MS, decisionTime),
       h1: candleRows(snapshot.h1, 18, H1_MS, decisionTime),
       m15: candleRows(snapshot.m15, 24, M15_MS, decisionTime),
+      ...(m5 ? { m5 } : {}),
     },
     candidate,
   };

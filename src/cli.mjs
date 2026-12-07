@@ -8,7 +8,7 @@ import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
 import { evaluate } from './strategy.mjs';
 
-const HELP = `Bot BingX USDT-M H4/H1/M15
+const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   paper  [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
          [--equity 1000] [--risk-percent 0.5] [--max-notional-multiple 1]
          [--fee-bps 5] [--slippage-bps 2] [--reward-risk 1.5] [--poll-seconds 30]
@@ -16,9 +16,9 @@ const HELP = `Bot BingX USDT-M H4/H1/M15
   check  --mode vst|live [--symbol BTC-USDT]
   analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
   vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
-         [--reward-risk 1.5] [--poll-seconds 30]
+         [--reward-risk 1.5] [--poll-seconds 10]
   live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
-         [--once] [--reward-risk 1.5] [--poll-seconds 30]
+         [--once] [--reward-risk 1.5] [--poll-seconds 10]
 
 Các lệnh check, vst và live dùng BINGX_API_KEY và BINGX_API_SECRET.
 Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
@@ -164,7 +164,8 @@ export async function run(args, {
       out(JSON.stringify({ symbol, mode, model, candidate, ...result }));
       return 0;
     }
-    const pollSeconds = decimal(values['poll-seconds'] ?? '30', 'poll-seconds', { min: 10, max: 60 });
+    const pollSeconds = decimal(values['poll-seconds'] ?? (command === 'paper' ? '30' : '10'),
+      'poll-seconds', { min: 10, max: 60 });
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
@@ -186,7 +187,7 @@ export async function run(args, {
       const client = new BingXClient({ mode: command, ...creds });
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
-        notional: values.notional, entryFilter, maySubmit: () => !signal.aborted,
+        notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
       });
       cycle = async () => log(await trader.cycle());
     }

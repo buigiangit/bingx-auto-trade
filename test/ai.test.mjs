@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_OPENAI_MODEL, OpenAIAnalysisError, OpenAIAnalyzer } from '../src/ai.mjs';
-import { H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+import { H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const DECISION_TIME = H4_MS * 125_000;
 const SECRET = 'fixture-api-key';
@@ -82,6 +82,28 @@ test('keeps read-only reviews at skip when the model tries to approve without a 
   const result = await analyzer.analyze(market(null));
   assert.equal(result.decision, 'skip');
   assert.doesNotMatch(result.reason, /Mở LONG/);
+});
+
+test('sends the running M5 quote separately from closed candles', async () => {
+  const input = market({
+    side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
+    referencePrice: 104, stopDistance: 4, takeDistance: 6, private: OMIT,
+  });
+  input.snapshot.m5 = candles(M5_MS);
+  let requests = 0;
+  const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async (_url, request) => {
+    requests++;
+    const sent = JSON.parse(JSON.parse(request.body).input);
+    assert.equal(sent.candidate.timeframe, 'M5');
+    assert.equal(sent.candidate.referencePrice, 104);
+    assert.equal(sent.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
+    assert.doesNotMatch(request.body, new RegExp(OMIT));
+    return outcome('approve', 'M5 hồi đúng hướng.');
+  } });
+  assert.equal((await analyzer.analyze(input)).decision, 'approve');
+  input.snapshot.m5.push({ ...input.snapshot.m5.at(-1), openTime: DECISION_TIME });
+  await assert.rejects(analyzer.analyze(input), /Tín hiệu M5/);
+  assert.equal(requests, 1);
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {

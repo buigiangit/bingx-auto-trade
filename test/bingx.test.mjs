@@ -70,7 +70,7 @@ test('a disconnected write surfaces one failure without repeating the order', as
 
 test('market snapshot shares the exchange cutoff and omits forming candles', async () => {
   const serverTime = 1_796_472_000_000 + 2_000;
-  const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000 };
+  const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000, '5m': 300_000 };
   const candle = time => ({ time, open: '10.2', high: '12', low: '9', close: '11' });
   const client = new BingXClient({
     fetchImpl: async (url, options) => {
@@ -87,9 +87,10 @@ test('market snapshot shares the exchange cutoff and omits forming candles', asy
       });
     },
   });
-  const data = await client.snapshot('BTC-USDT');
+  const data = await client.snapshot('BTC-USDT', { includeM5: true });
+  assert.ok(data.m5.length > 0);
   for (const [interval, rows] of Object.entries(data)) {
-    const width = widths[{ h4: '4h', h1: '1h', m15: '15m' }[interval]];
+    const width = widths[{ h4: '4h', h1: '1h', m15: '15m', m5: '5m' }[interval]];
     const cutoff = serverTime - 3_000;
     assert.equal(rows.at(-1).openTime, Math.floor(cutoff / width) * width - width);
     assert.equal(rows[0].open, 10.2);

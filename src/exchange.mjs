@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 
 import { StateFile } from './state.mjs';
-import { evaluate, M15_MS } from './strategy.mjs';
+import { evaluate, evaluateM5, M5_MS, M15_MS } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
@@ -9,7 +10,9 @@ const TICKER = '/openApi/swap/v1/ticker/price';
 const POSITION_MODE = '/openApi/swap/v1/positionSide/dual';
 const WORKING_TYPE = 'CONTRACT_PRICE';
 const SIGNAL_AGE_MS = 90_000;
+const M5_SIGNAL_AGE_MS = 45_000;
 const QUOTE_AGE_MS = 5_000;
+const QUOTE_SPACING_MS = 1_200;
 const SCALE = 18;
 const UNIT = 10n ** BigInt(SCALE);
 const MAX_UNITS = 10n ** 20n * UNIT;
@@ -99,8 +102,13 @@ function currentQuote(now, timestamp) {
   return now - timestamp >= -1000 && now - timestamp <= QUOTE_AGE_MS;
 }
 
-function currentSignal(now, candleTime) {
-  const age = now - candleTime - M15_MS;
+function currentSignal(now, signal) {
+  if (signal.observedAt !== undefined) {
+    const age = now - signal.observedAt;
+    return age >= -1_000 && age <= M5_SIGNAL_AGE_MS
+      && now >= signal.candleTime && now < signal.candleTime + M5_MS;
+  }
+  const age = now - signal.candleTime - M15_MS;
   return age >= 0 && age <= SIGNAL_AGE_MS;
 }
 
@@ -132,10 +140,10 @@ function orderParams(intent, symbol) {
   };
 }
 
-function plan(symbol, candle, signal, quote, notional, contract) {
+function plan(symbol, referencePrice, signal, quote, notional, contract) {
   const stopDistance = positiveUnits(signal.stopDistance, 'down');
   const takeDistance = positiveUnits(signal.takeDistance, 'up');
-  if (abs(quote - positiveUnits(candle.close, 'nearest')) * 4n > stopDistance) {
+  if (abs(quote - positiveUnits(referencePrice, 'nearest')) * 4n > stopDistance) {
     throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
   }
 
@@ -213,8 +221,11 @@ export class ExchangeTrader {
   #maySubmit;
   #entryFilter;
   #reviewed;
+  #intrabar;
+  #nextQuoteAt = 0;
 
-  constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true, entryFilter }) {
+  constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
+    entryFilter, intrabar = false }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
@@ -228,6 +239,7 @@ export class ExchangeTrader {
     this.#rewardRisk = rewardRisk;
     this.#maySubmit = maySubmit;
     this.#entryFilter = entryFilter;
+    this.#intrabar = intrabar;
     this.#store = new StateFile(statePath);
 
     const metadata = { version: 1, mode: client.mode, symbol, accountHash: hash(accountIdentity) };
@@ -317,14 +329,22 @@ export class ExchangeTrader {
   }
 
   async #quote() {
-    const raw = await this.#client.publicGet(TICKER, { symbol: this.#symbol });
+    const wait = this.#nextQuoteAt - performance.now();
+    if (wait > 0) await pause(Math.ceil(wait));
+    let raw;
+    try {
+      raw = await this.#client.publicGet(TICKER, { symbol: this.#symbol });
+    } finally {
+      this.#nextQuoteAt = performance.now() + QUOTE_SPACING_MS;
+    }
     const matches = (Array.isArray(raw) ? rows(raw) : [payloadObject(raw)])
       .filter((ticker) => ticker.symbol === this.#symbol);
     if (matches.length !== 1) throw new Error('Không xác nhận được báo giá BingX.');
     const [quote] = matches;
     const timestamp = millis(quote.time);
     if (!currentQuote(this.#client.now(), timestamp)) throw new Error('Báo giá BingX đã cũ.');
-    return { timestamp, price: positiveUnits(quote.price) };
+    const units = positiveUnits(quote.price);
+    return { timestamp, price: Number(quote.price), units };
   }
 
   async #reconcile(intent) {
@@ -385,31 +405,33 @@ export class ExchangeTrader {
     const previous = this.#state.intent;
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
 
-    const snapshot = await this.#client.snapshot(this.#symbol);
+    const snapshot = await this.#client.snapshot(this.#symbol, { includeM5: this.#intrabar });
     const { h4, h1, m15 } = snapshot;
-    const signal = evaluate(h4, h1, m15, this.#rewardRisk);
+    const signal = this.#intrabar
+      ? evaluateM5(snapshot, await this.#quote(), this.#rewardRisk)
+      : evaluate(h4, h1, m15, this.#rewardRisk);
     if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
     if (previous && signal.candleTime <= previous.candleTime) {
       return `${this.#symbol} đã xử lý tín hiệu của nến này.`;
     }
-    if (!currentSignal(this.#client.now(), signal.candleTime)) return `${this.#symbol} tín hiệu đã hết hạn.`;
+    if (!currentSignal(this.#client.now(), signal)) return `${this.#symbol} tín hiệu đã hết hạn.`;
 
     await this.#checkFlatAccount();
     const contract = await this.#contract();
-    const candle = m15.at(-1);
-    if (!this.#entryFilter) return this.#enter(signal, candle, contract);
+    const referencePrice = signal.referencePrice ?? m15.at(-1).close;
+    if (!this.#entryFilter) return this.#enter(signal, referencePrice, contract, snapshot);
     if (!this.#maySubmit()) return 'Đã dừng trước khi kiểm tra tín hiệu bằng AI.';
-    if (!currentSignal(this.#client.now(), signal.candleTime)) return `${this.#symbol} tín hiệu đã hết hạn.`;
+    if (!currentSignal(this.#client.now(), signal)) return `${this.#symbol} tín hiệu đã hết hạn.`;
 
     const review = await this.#reviewEntry(snapshot, signal);
     if (!review.approved) return review.message;
     try {
       if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
-      if (!currentSignal(this.#client.now(), signal.candleTime)) {
+      if (!currentSignal(this.#client.now(), signal)) {
         return `${review.message} Tín hiệu đã hết hạn sau khi kiểm tra bằng AI.`;
       }
       await this.#checkFlatAccount();
-      return `${review.message} ${await this.#enter(signal, candle, contract)}`;
+      return `${review.message} ${await this.#enter(signal, referencePrice, contract, snapshot)}`;
     } catch (error) {
       throw new Error(`${review.message} ${error.message}`, { cause: error });
     }
@@ -443,17 +465,21 @@ export class ExchangeTrader {
     return this.#reviewed;
   }
 
-  async #enter(signal, candle, contract) {
+  async #enter(signal, referencePrice, contract, snapshot) {
     // Keep the signing clock current before the final quote and submission checks.
     await this.#client.syncClock();
     const quote = await this.#quote();
-    const intent = plan(this.#symbol, candle, signal, quote.price, this.#notional, contract);
-    if (!this.#maySubmit()) return 'Đã dừng trước khi ghi nhận lệnh BingX.';
-    if (this.#entryFilter) {
-      const now = this.#client.now();
-      if (!currentSignal(now, signal.candleTime) || !currentQuote(now, quote.timestamp)) {
-        return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi ghi nhận lệnh.`;
+    if (signal.observedAt !== undefined) {
+      const confirmed = evaluateM5(snapshot, quote, this.#rewardRisk);
+      if (!confirmed || confirmed.side !== signal.side || confirmed.candleTime !== signal.candleTime) {
+        return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5.`;
       }
+    }
+    const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, contract);
+    if (!this.#maySubmit()) return 'Đã dừng trước khi ghi nhận lệnh BingX.';
+    const beforeWrite = this.#client.now();
+    if (!currentSignal(beforeWrite, signal) || !currentQuote(beforeWrite, quote.timestamp)) {
+      return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi ghi nhận lệnh.`;
     }
     this.#save(intent);
 
@@ -462,7 +488,7 @@ export class ExchangeTrader {
       this.#save({ ...intent, state: 'complete' });
       return 'Đã dừng trước khi gửi lệnh BingX.';
     }
-    if (!currentSignal(now, signal.candleTime) || !currentQuote(now, quote.timestamp)) {
+    if (!currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
       this.#save({ ...intent, state: 'complete' });
       return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi gửi.`;
     }
