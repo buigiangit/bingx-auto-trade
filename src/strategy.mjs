@@ -1,4 +1,5 @@
-export const M15_MS = 15 * 60 * 1_000;
+export const M5_MS = 5 * 60 * 1_000;
+export const M15_MS = 3 * M5_MS;
 export const H1_MS = 4 * M15_MS;
 export const H4_MS = 4 * H1_MS;
 
@@ -84,6 +85,18 @@ function atr(candles) {
   return value;
 }
 
+function protection(side, price, candles, rewardRisk) {
+  const volatility = atr(candles);
+  if (!Number.isFinite(volatility) || volatility <= 0) return null;
+  const swing = candles.slice(-SWING_PERIOD);
+  const swingDistance = side === 'LONG'
+    ? price - Math.min(...swing.map(candle => candle.low))
+    : Math.max(...swing.map(candle => candle.high)) - price;
+  const stopDistance = Math.max(volatility, swingDistance + volatility * SWING_BUFFER_ATR);
+  const takeDistance = stopDistance * rewardRisk;
+  return Number.isFinite(takeDistance) && takeDistance > 0 ? { stopDistance, takeDistance } : null;
+}
+
 /**
  * Evaluate the latest closed M15 candle, using only H4 and H1 candles closed
  * by that time. Each input is sorted by ascending UTC epoch milliseconds.
@@ -122,18 +135,39 @@ export function evaluate(h4, h1, m15, rewardRisk = 1.5) {
     return null;
   }
 
-  const volatility = atr(m15History);
-  if (!Number.isFinite(volatility) || volatility <= 0) {
+  const levels = protection(side, current.close, m15History, rewardRisk);
+  return levels ? { side, candleTime: current.openTime, ...levels } : null;
+}
+
+/** Use the exchange ticker as the running price inside the current M5 candle. */
+export function evaluateM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk = 1.5) {
+  if (!Number.isFinite(rewardRisk) || rewardRisk <= 0) {
+    throw new RangeError('rewardRisk must be positive and finite');
+  }
+  if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(price) || price <= 0) {
     return null;
   }
-  const swing = m15History.slice(-SWING_PERIOD);
-  const swingDistance = side === 'LONG'
-    ? current.close - Math.min(...swing.map(candle => candle.low))
-    : Math.max(...swing.map(candle => candle.high)) - current.close;
-  const stopDistance = Math.max(volatility, swingDistance + volatility * SWING_BUFFER_ATR);
-  const takeDistance = stopDistance * rewardRisk;
-  if (!Number.isFinite(takeDistance) || takeDistance <= 0) {
-    return null;
-  }
-  return { side, candleTime: current.openTime, stopDistance, takeDistance };
+  const h4History = closedSegment(h4, H4_MS, timestamp);
+  const h1History = closedSegment(h1, H1_MS, timestamp);
+  const m15History = closedSegment(m15, M15_MS, timestamp);
+  const m5History = closedSegment(m5, M5_MS, timestamp);
+  if (h4History.length < MIN_H4_CANDLES || h1History.length < MIN_H1_CANDLES
+      || m15History.length < MIN_M15_CANDLES || m5History.length < 50) return null;
+
+  const side = trend(h4History, 50, 200);
+  if (!side || side !== trend(h1History, 20, 50)) return null;
+  const m15Close = m15History.at(-1).close;
+  const m15Ema = ema(m15History, 20);
+  const previousClose = m5History.at(-1).close;
+  const fast = ema(m5History, 20);
+  const slow = ema(m5History, 50);
+  const crossed = side === 'LONG'
+    ? m15Close > m15Ema && fast > slow && previousClose <= fast && price > fast
+    : m15Close < m15Ema && fast < slow && previousClose >= fast && price < fast;
+  if (!crossed) return null;
+
+  const levels = protection(side, price, m5History, rewardRisk);
+  return levels ? {
+    side, candleTime: timestamp - timestamp % M5_MS, observedAt: timestamp, referencePrice: price, ...levels,
+  } : null;
 }

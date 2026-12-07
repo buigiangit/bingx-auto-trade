@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { ExchangeTrader } from '../src/exchange.mjs';
 import { StateFile } from '../src/state.mjs';
-import { H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+import { H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const CLOSE_TIME = 400 * H4_MS;
 const SYMBOL = 'BTC-USDT';
@@ -275,3 +275,43 @@ test('AI approval cannot bypass signal expiry or a position opened during review
     trader.close();
   }
 });
+
+for (const reverses of [false, true]) {
+  test(reverses ? 'a quote that loses the M5 crossing before submit blocks the order'
+    : 'an approved M5 crossing can submit before the candle closes', async t => {
+    const { create, client, state } = makeExchange(t, {
+      intrabar: true,
+      async entryFilter({ signal }) {
+        assert.equal(signal.candleTime, CLOSE_TIME);
+        assert.equal(signal.observedAt, client.time - client.quoteAge);
+        assert.equal(state().intent, null);
+        if (reverses) client.quotePrice = 104;
+        return { decision: 'approve', reason: 'M5 hồi đúng hướng.' };
+      },
+    });
+    client.time = CLOSE_TIME + 20_000;
+    client.quotePrice = 106;
+    client.snapshot = async (_symbol, { includeM5 }) => {
+      assert.equal(includeM5, true);
+      return {
+        ...snapshot(1), m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+      };
+    };
+    const trader = create();
+    try {
+      const message = await trader.cycle();
+      if (reverses) {
+        assert.match(message, /giá mới không còn xác nhận tín hiệu M5/);
+        assert.equal(client.submissions.length, 0);
+        assert.equal(state().intent, null);
+      } else {
+        assert.match(message, /đã xác nhận SL\/TP/);
+        assert.equal(client.submissions.length, 1);
+        assert.equal(state().intent.candleTime, CLOSE_TIME);
+        assert.ok(client.time < CLOSE_TIME + M5_MS);
+      }
+    } finally {
+      trader.close();
+    }
+  });
+}

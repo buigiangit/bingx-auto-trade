@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluate, H1_MS, H4_MS, M15_MS } from '../src/strategy.mjs';
+import { evaluate, evaluateM5, H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const CLOSE_TIME = H4_MS * 400;
 
@@ -63,3 +63,24 @@ test('an M15 candle must cross the EMA and end at a timeframe boundary', () => {
   assert.equal(evaluate(h4, h1, misaligned), null);
   assert.throws(() => evaluate(h4, h1, pullback(1), Infinity), RangeError);
 });
+
+for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
+  test(`${side} can enter from a ticker crossing during a still-open M5 candle`, () => {
+    const data = {
+      h4: trend(H4_MS, 220, direction),
+      h1: trend(H1_MS, 100, direction),
+      m15: pullback(direction),
+      m5: trend(M5_MS, 60, direction).map((bar, i) =>
+        candle(bar.openTime, 100 + direction * (i === 59 ? 4 : i / 10))),
+    };
+    const quote = { timestamp: CLOSE_TIME + 20_000, price: 100 + direction * 6 };
+    const signal = evaluateM5(data, quote);
+    assert.equal(signal.side, side);
+    assert.equal(signal.candleTime, CLOSE_TIME);
+    assert.equal(signal.observedAt, quote.timestamp);
+    assert.equal(signal.takeDistance, signal.stopDistance * 1.5);
+    assert.equal(evaluateM5(data, { ...quote, price: 100 + direction * 4 }), null);
+    assert.equal(evaluateM5({ ...data, m15: pullback(-direction) }, quote), null);
+    assert.equal(evaluateM5(data, { ...quote, timestamp: CLOSE_TIME + M5_MS }), null);
+  });
+}
