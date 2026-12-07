@@ -5,7 +5,7 @@ services:
     plan: 0.5c-512mb
     buildCommand: true
     startCommand: node src/render-worker.mjs
-    autoDeployTrigger: "off"
+    autoDeployTrigger: "commit"
     disk:
       name: bingx-trade-state
       mountPath: /var/data
