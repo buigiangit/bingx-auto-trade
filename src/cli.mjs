@@ -172,12 +172,13 @@ export async function run(args, {
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
-    let lastCycleMessage;
+    let lastCycleKey;
     let lastCycleLogAt = 0;
     const logCycle = message => {
       const now = Date.now();
-      if (message === lastCycleMessage && now - lastCycleLogAt < 60_000) return;
-      lastCycleMessage = message;
+      const key = /^\[([A-Z0-9_]+)\]/.exec(message)?.[1] ?? message;
+      if (key === lastCycleKey && now - lastCycleLogAt < 60_000) return;
+      lastCycleKey = key;
       lastCycleLogAt = now;
       log(message);
     };
