@@ -6,6 +6,7 @@ export const H4_MS = 4 * H1_MS;
 export const MIN_H4_CANDLES = 200;
 export const MIN_H1_CANDLES = 50;
 export const MIN_M15_CANDLES = 21;
+const MIN_M5_CANDLES = 50;
 
 const ATR_PERIOD = 14;
 const SWING_PERIOD = 5;
@@ -140,34 +141,74 @@ export function evaluate(h4, h1, m15, rewardRisk = 1.5) {
 }
 
 /** Use the exchange ticker as the running price inside the current M5 candle. */
-export function evaluateM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk = 1.5) {
+export function evaluateM5(snapshot, quote, rewardRisk = 1.5) {
+  return inspectM5(snapshot, quote, rewardRisk).signal;
+}
+
+function noEntry(code, reason) {
+  return { signal: null, code, reason };
+}
+
+function displayPrice(value) {
+  return Number(value.toPrecision(8)).toString();
+}
+
+export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk = 1.5) {
   if (!Number.isFinite(rewardRisk) || rewardRisk <= 0) {
     throw new RangeError('rewardRisk must be positive and finite');
   }
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(price) || price <= 0) {
-    return null;
+    return noEntry('QUOTE_INVALID', 'Báo giá hoặc thời gian báo giá M5 không hợp lệ.');
   }
   const h4History = closedSegment(h4, H4_MS, timestamp);
   const h1History = closedSegment(h1, H1_MS, timestamp);
   const m15History = closedSegment(m15, M15_MS, timestamp);
   const m5History = closedSegment(m5, M5_MS, timestamp);
-  if (h4History.length < MIN_H4_CANDLES || h1History.length < MIN_H1_CANDLES
-      || m15History.length < MIN_M15_CANDLES || m5History.length < 50) return null;
+  const frames = [
+    ['H4', h4History, MIN_H4_CANDLES], ['H1', h1History, MIN_H1_CANDLES],
+    ['M15', m15History, MIN_M15_CANDLES], ['M5', m5History, MIN_M5_CANDLES],
+  ];
+  const missing = frames.find(([, history, minimum]) => history.length < minimum);
+  if (missing) {
+    const [frame, history, minimum] = missing;
+    const reason = history.length === 0
+      ? `Đang chờ nến ${frame} đã đóng mới nhất từ BingX.`
+      : `${frame} mới có ${history.length} nến đã đóng liên tục, cần ${minimum} nến.`;
+    return noEntry(`${frame}_HISTORY`, reason);
+  }
 
   const side = trend(h4History, 50, 200);
-  if (!side || side !== trend(h1History, 20, 50)) return null;
+  if (!side) return noEntry('H4_TREND', 'H4 chưa xác định được hướng LONG hoặc SHORT theo EMA50 và EMA200.');
+  const h1Side = trend(h1History, 20, 50);
+  if (!h1Side) return noEntry('H1_TREND', `H4 hướng ${side}, nhưng H1 chưa xác nhận theo EMA20 và EMA50.`);
+  if (side !== h1Side) return noEntry('H1_DIRECTION', `H4 hướng ${side}, H1 hướng ${h1Side}. Cần hai khung cùng hướng.`);
+
+  const long = side === 'LONG';
+  const targetSide = long ? 'trên' : 'dưới';
   const m15Close = m15History.at(-1).close;
   const m15Ema = ema(m15History, 20);
+  if (!(long ? m15Close > m15Ema : m15Close < m15Ema)) {
+    return noEntry(`M15_${side}`, `Chờ ${side}. M15 đóng ở ${displayPrice(m15Close)}, cần đóng ${targetSide} EMA20 (${displayPrice(m15Ema)}).`);
+  }
+
   const previousClose = m5History.at(-1).close;
   const fast = ema(m5History, 20);
   const slow = ema(m5History, 50);
-  const crossed = side === 'LONG'
-    ? m15Close > m15Ema && fast > slow && previousClose <= fast && price > fast
-    : m15Close < m15Ema && fast < slow && previousClose >= fast && price < fast;
-  if (!crossed) return null;
+  if (!(long ? fast > slow : fast < slow)) {
+    return noEntry(`M5_TREND_${side}`, `Chờ ${side}. EMA20 M5 (${displayPrice(fast)}) cần nằm ${targetSide} EMA50 (${displayPrice(slow)}).`);
+  }
+  if (!(long ? previousClose <= fast : previousClose >= fast)) {
+    const pullbackSide = long ? 'tại hoặc dưới' : 'tại hoặc trên';
+    return noEntry(`M5_PULLBACK_${side}`, `Chờ nhịp hồi ${side}. Nến M5 trước cần đóng ${pullbackSide} EMA20 (${displayPrice(fast)}).`);
+  }
+  if (!(long ? price > fast : price < fast)) {
+    const crossing = long ? 'vượt lên trên' : 'đi xuống dưới';
+    return noEntry(`M5_CROSS_${side}`, `Chờ ${side}. Giá M5 ${displayPrice(price)} cần ${crossing} EMA20 (${displayPrice(fast)}).`);
+  }
 
   const levels = protection(side, price, m5History, rewardRisk);
-  return levels ? {
+  if (!levels) return noEntry('M5_PROTECTION', 'Chưa tính được khoảng SL/TP hợp lệ từ dữ liệu M5.');
+  return { signal: {
     side, candleTime: timestamp - timestamp % M5_MS, observedAt: timestamp, referencePrice: price, ...levels,
-  } : null;
+  } };
 }

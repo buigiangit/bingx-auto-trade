@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 
+import { OpenAIAnalysisError } from './ai.mjs';
+import { BingXError } from './bingx.mjs';
 import { StateFile } from './state.mjs';
-import { evaluate, evaluateM5, M5_MS, M15_MS } from './strategy.mjs';
+import { evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
@@ -141,12 +143,15 @@ function reviewFingerprint(snapshot, signal) {
   return hash(JSON.stringify(key));
 }
 
-function validAiStop(signal, price) {
-  if (!Number.isFinite(price) || price <= 0) return false;
+function aiStopProblem(signal, price) {
+  if (!Number.isFinite(price) || price <= 0) return 'thiếu hoặc không hợp lệ';
   const { referencePrice, stopDistance, side } = signal;
-  return side === 'LONG'
-    ? price < referencePrice && price >= referencePrice - stopDistance
-    : price > referencePrice && price <= referencePrice + stopDistance;
+  const long = side === 'LONG';
+  if (long ? price >= referencePrice : price <= referencePrice) return `sai hướng ${side}`;
+  if (long ? price < referencePrice - stopDistance : price > referencePrice + stopDistance) {
+    return 'vượt khoảng SL tối đa theo ATR và đỉnh/đáy M5';
+  }
+  return null;
 }
 
 function displayReason(reason) {
@@ -372,9 +377,8 @@ export class ExchangeTrader {
     if (dualSidePosition !== false && dualSidePosition !== 'false') {
       throw new Error('Chế độ One-way chưa được xác nhận.');
     }
-    if ((await this.#orders()).length || (await this.#positions()).length) {
-      throw new Error(`${this.#symbol} đang có vị thế hoặc lệnh mở.`);
-    }
+    if ((await this.#orders()).length) throw new Error(`${this.#symbol} đang có lệnh mở. Bot chưa gửi thêm lệnh.`);
+    if ((await this.#positions()).length) throw new Error(`${this.#symbol} đang có vị thế. Bot chờ vị thế đóng.`);
   }
 
   async #contract() {
@@ -472,13 +476,25 @@ export class ExchangeTrader {
     const previous = this.#state.intent;
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
 
-    const snapshot = await this.#client.snapshot(this.#symbol, {
-      includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
-    });
+    let snapshot, quote;
+    try {
+      snapshot = await this.#client.snapshot(this.#symbol, {
+        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
+      });
+      if (this.#intrabar) quote = await this.#entryQuote();
+    } catch (error) {
+      if (!(error instanceof BingXError)) throw error;
+      const throttled = error.apiCode === 100410 || error.httpStatus === 429;
+      const reason = throttled
+        ? 'BingX giới hạn lượt truy vấn dữ liệu. Bot sẽ chờ rồi thử lại.'
+        : error.message;
+      const code = throttled ? 'MARKET_RATE_LIMIT' : 'MARKET_DATA';
+      throw new Error(`[${code}] ${this.#symbol} chưa xét điểm vào. ${reason}`, { cause: error });
+    }
     const { h4, h1, m15 } = snapshot;
-    const signal = this.#intrabar
-      ? evaluateM5(snapshot, await this.#entryQuote(), this.#rewardRisk)
-      : evaluate(h4, h1, m15, this.#rewardRisk);
+    const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk) : null;
+    if (assessment?.reason) return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
+    const signal = assessment ? assessment.signal : evaluate(h4, h1, m15, this.#rewardRisk);
     if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
     if (previous && signal.candleTime <= previous.candleTime) {
       return `${this.#symbol} đã xử lý tín hiệu của nến này.`;
@@ -529,8 +545,9 @@ export class ExchangeTrader {
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason);
         if (reason && result.decision === 'approve') {
-          if (signal.observedAt !== undefined && !validAiStop(signal, result.stopLossPrice)) {
-            message = 'AI trả điểm SL sai hướng, thiếu hoặc vượt giới hạn kỹ thuật. Bỏ qua tín hiệu.';
+          const problem = signal.observedAt === undefined ? null : aiStopProblem(signal, result.stopLossPrice);
+          if (problem) {
+            message = `AI trả điểm SL ${problem}. Bỏ qua tín hiệu.`;
           } else {
             approved = true;
             message = `AI chấp thuận tín hiệu. ${reason}`;
@@ -540,8 +557,9 @@ export class ExchangeTrader {
           message = `AI bỏ qua tín hiệu. ${reason}`;
         }
       }
-    } catch {
-      message = 'Bộ lọc AI gặp lỗi. Bỏ qua tín hiệu nến này.';
+    } catch (error) {
+      const detail = error instanceof OpenAIAnalysisError ? `${displayReason(error.message)} ` : '';
+      message = `Bộ lọc AI gặp lỗi. ${detail}Bỏ qua tín hiệu nến này.`;
     }
     this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
     return this.#reviewed;
@@ -552,9 +570,10 @@ export class ExchangeTrader {
     await this.#client.syncClock();
     const quote = await this.#quote();
     if (signal.observedAt !== undefined) {
-      const confirmed = evaluateM5(snapshot, quote, this.#rewardRisk);
-      if (!confirmed || confirmed.side !== signal.side || confirmed.candleTime !== signal.candleTime) {
-        return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5.`;
+      const confirmed = inspectM5(snapshot, quote, this.#rewardRisk);
+      if (!confirmed.signal || confirmed.signal.side !== signal.side || confirmed.signal.candleTime !== signal.candleTime) {
+        const detail = confirmed.reason ?? 'Hướng tín hiệu hoặc nến M5 đã thay đổi trong lúc chờ đặt lệnh.';
+        return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5. ${detail}`;
       }
     }
     const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, this.#rewardRisk, contract);

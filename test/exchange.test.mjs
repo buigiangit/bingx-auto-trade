@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { OpenAIAnalysisError } from '../src/ai.mjs';
+import { BingXError } from '../src/bingx.mjs';
 import { ExchangeTrader } from '../src/exchange.mjs';
 import { StateFile } from '../src/state.mjs';
 import { H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
@@ -224,6 +226,7 @@ test('AI rejections, invalid verdicts, and provider errors block entries for the
     [{ decision: 'skip', reason: 'Tín hiệu yếu.\u2028Kiểm tra lại.' }, /AI bỏ qua tín hiệu.*Kiểm tra lại/],
     [{ decision: 'approve', reason: '  ' }, /quyết định không hợp lệ/],
     [new Error('raw provider secret\ninjected line'), /Bộ lọc AI gặp lỗi/],
+    [new OpenAIAnalysisError('OpenAI trả HTTP 429 khi phân tích.'), /Bộ lọc AI gặp lỗi.*HTTP 429/],
   ];
   let calls = 0;
   const { create, client, state } = makeExchange(t, {
@@ -271,6 +274,25 @@ test('AI approval cannot bypass signal expiry or a position opened during review
     assert.equal(calls, 2);
     assert.equal(state().intent, null);
     assert.equal(client.quoteCalls, 0);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('reports missing entry conditions and BingX rate limiting without submitting an order', async t => {
+  const { create, client } = makeExchange(t, { intrabar: true });
+  client.time = CLOSE_TIME + 20_000;
+  client.quotePrice = 104;
+  client.snapshot = async () => ({
+    ...snapshot(1), m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+  });
+  client.signedGet = async () => assert.fail('Should not query account when there is no entry');
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /\[M5_CROSS_LONG\] BTC-USDT Chờ LONG\. Giá M5 104 cần vượt lên trên EMA20/);
+    client.snapshot = async () => { throw new BingXError('Internal API details', { apiCode: 100410 }); };
+    await assert.rejects(trader.cycle(), /\[MARKET_RATE_LIMIT\].*BingX giới hạn lượt truy vấn/);
     assert.equal(client.submissions.length, 0);
   } finally {
     trader.close();

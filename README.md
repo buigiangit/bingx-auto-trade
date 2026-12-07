@@ -107,6 +107,8 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 
 Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc định chạy `paper` nếu chưa đặt chế độ. Để chạy thật, đặt `BINGX_TRADE_MODE=live`, `BINGX_CONFIRM_LIVE_ORDERS=true` và số tiền bạn chọn, rồi lưu và triển khai lại. Mở **Logs** để kiểm tra worker đã nhận chế độ và mã hợp đồng. Trước khi chạy worker, dừng bản bot trên máy tính nếu cả hai dùng cùng tài khoản BingX và mã hợp đồng.
 
+Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
+
 Nếu tự tạo worker thay vì dùng Blueprint, đặt **Build Command** là `npm test`, **Start Command** là `node src/render-worker.mjs`, chọn Node.js 24 và gắn Persistent Disk đúng đường dẫn `/var/data`. Worker dừng ngay nếu thiếu ổ đĩa. Khi Render dừng worker bình thường, bot xử lý `SIGTERM` để hoàn tất vòng hiện tại và nhả khóa trạng thái.
 
 ## Trạng thái và kiểm thử

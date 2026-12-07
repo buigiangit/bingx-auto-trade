@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluate, evaluateM5, H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
+import { evaluate, evaluateM5, inspectM5, H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const CLOSE_TIME = H4_MS * 400;
 
@@ -79,8 +79,15 @@ for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
     assert.equal(signal.candleTime, CLOSE_TIME);
     assert.equal(signal.observedAt, quote.timestamp);
     assert.equal(signal.takeDistance, signal.stopDistance * 1.5);
-    assert.equal(evaluateM5(data, { ...quote, price: 100 + direction * 4 }), null);
-    assert.equal(evaluateM5({ ...data, m15: pullback(-direction) }, quote), null);
-    assert.equal(evaluateM5(data, { ...quote, timestamp: CLOSE_TIME + M5_MS }), null);
+    const waiting = inspectM5(data, { ...quote, price: 100 + direction * 4 });
+    assert.equal(waiting.signal, null);
+    assert.equal(waiting.code, `M5_CROSS_${side}`);
+    assert.match(waiting.reason, /Giá M5 .* EMA20/);
+    assert.equal(inspectM5({ ...data, m15: pullback(-direction) }, quote).code, `M15_${side}`);
+    assert.equal(inspectM5({ ...data, h1: trend(H1_MS, 100, -direction) }, quote).code, 'H1_DIRECTION');
+    assert.equal(inspectM5(data, { ...quote, timestamp: CLOSE_TIME + M5_MS }).code, 'M5_HISTORY');
+    const extended = data.m5.slice();
+    extended[extended.length - 1] = candle(CLOSE_TIME - M5_MS, 100 + direction * 6);
+    assert.equal(inspectM5({ ...data, m5: extended }, quote).code, `M5_PULLBACK_${side}`);
   });
 }
