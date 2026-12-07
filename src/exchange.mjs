@@ -15,6 +15,9 @@ const QUOTE_AGE_MS = 5_000;
 const QUOTE_SPACING_MS = 1_200;
 const SCALE = 18;
 const UNIT = 10n ** BigInt(SCALE);
+const BPS = 10_000n;
+const ESTIMATED_TAKER_FEE_BPS = 5n;
+const ESTIMATED_SLIPPAGE_BPS = 5n;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
 
@@ -74,6 +77,23 @@ function abs(value) {
   return value < 0n ? -value : value;
 }
 
+function ceilRatio(numerator, denominator) {
+  return (numerator + denominator - 1n) / denominator;
+}
+
+function estimatedPayoffAt(quote, stop, target, long) {
+  const direction = long ? 1n : -1n;
+  const slip = price => ceilRatio(price * ESTIMATED_SLIPPAGE_BPS, BPS);
+  const entry = quote + direction * slip(quote);
+  const exitAtStop = stop - direction * slip(stop);
+  const exitAtTarget = target - direction * slip(target);
+  const fees = exit => ceilRatio((entry + exit) * ESTIMATED_TAKER_FEE_BPS, BPS);
+  return {
+    risk: direction * (entry - exitAtStop) + fees(exitAtStop),
+    reward: direction * (exitAtTarget - entry) - fees(exitAtTarget),
+  };
+}
+
 function payloadObject(value, wrapper) {
   if (wrapper && value && Object.hasOwn(value, wrapper)) value = value[wrapper];
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -112,6 +132,23 @@ function currentSignal(now, signal) {
   return age >= 0 && age <= SIGNAL_AGE_MS;
 }
 
+function reviewFingerprint(snapshot, signal) {
+  // A reused review keeps its original quote and expiry. Only the identical
+  // closed history, side, and M5 candle can use it on a later price update.
+  const key = signal.observedAt === undefined
+    ? { snapshot, signal }
+    : { snapshot, side: signal.side, candleTime: signal.candleTime };
+  return hash(JSON.stringify(key));
+}
+
+function validAiStop(signal, price) {
+  if (!Number.isFinite(price) || price <= 0) return false;
+  const { referencePrice, stopDistance, side } = signal;
+  return side === 'LONG'
+    ? price < referencePrice && price >= referencePrice - stopDistance
+    : price > referencePrice && price <= referencePrice + stopDistance;
+}
+
 function displayReason(reason) {
   if (typeof reason !== 'string') return '';
   return reason.slice(0, 240).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/gu, ' ').trim();
@@ -140,34 +177,51 @@ function orderParams(intent, symbol) {
   };
 }
 
-function plan(symbol, referencePrice, signal, quote, notional, contract) {
-  const stopDistance = positiveUnits(signal.stopDistance, 'down');
-  const takeDistance = positiveUnits(signal.takeDistance, 'up');
-  if (abs(quote - positiveUnits(referencePrice, 'nearest')) * 4n > stopDistance) {
-    throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
+function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contract) {
+  const long = signal.side === 'LONG';
+  const ref = positiveUnits(referencePrice, 'nearest');
+  const technicalDistance = positiveUnits(signal.stopDistance, 'down');
+  const aiStop = signal.aiStopPrice === undefined ? null : positiveUnits(signal.aiStopPrice, long ? 'up' : 'down');
+  const driftBasis = aiStop === null ? technicalDistance : abs(ref - aiStop);
+  if (aiStop !== null && (long ? quote <= aiStop : quote >= aiStop)) {
+    throw new Error('Bỏ qua lệnh. Báo giá hiện tại đã chạm hoặc vượt điểm SL do AI chọn.');
   }
-
-  const quantityScale = precision(contract.quantityPrecision);
-  const quantityFactor = 10n ** BigInt(quantityScale);
-  const quantity = notional * quantityFactor / quote;
-  if (quantity * UNIT < positiveUnits(contract.tradeMinQuantity) * quantityFactor
-      || quantity * quote < positiveUnits(contract.tradeMinUSDT) * quantityFactor) {
-    throw new Error('Giá trị lệnh thấp hơn mức tối thiểu của hợp đồng BingX.');
+  if (abs(quote - ref) * 4n > driftBasis) {
+    throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
   }
 
   const priceScale = precision(contract.pricePrecision);
   const tick = 10n ** BigInt(SCALE - priceScale);
-  const long = signal.side === 'LONG';
-  const stop = long ? quote - stopDistance : quote + stopDistance;
-  const target = long ? quote + takeDistance : quote - takeDistance;
-  if (stop <= 0n || target <= 0n) throw new Error('Giá SL hoặc TP ngoài phạm vi.');
+  const stop = aiStop ?? (long ? quote - technicalDistance : quote + technicalDistance);
+  if (stop <= 0n) throw new Error('Giá SL ngoài phạm vi.');
   const rounding = long ? tick - 1n : 0n;
   const stopTicks = (stop + rounding) / tick;
+  const roundedStop = stopTicks * tick;
+  if (aiStop !== null && (long ? roundedStop >= quote : roundedStop <= quote)) {
+    throw new Error('Bỏ qua lệnh. Điểm SL do AI chọn quá gần giá hiện tại sau khi làm tròn.');
+  }
+  const takeDistance = aiStop === null
+    ? positiveUnits(signal.takeDistance, 'up')
+    : ceilRatio(abs(quote - roundedStop) * positiveUnits(rewardRisk, 'down'), UNIT);
+  const target = long ? quote + takeDistance : quote - takeDistance;
+  if (target <= 0n) throw new Error('Giá TP ngoài phạm vi.');
   const targetTicks = (target + rounding) / tick;
   const low = (long ? stopTicks : targetTicks) * tick;
   const high = (long ? targetTicks : stopTicks) * tick;
   if (!(low > 0n && low < quote && quote < high)) {
     throw new Error('Không thể làm tròn SL và TP theo quy cách hợp đồng BingX.');
+  }
+
+  const { risk, reward } = estimatedPayoffAt(quote, roundedStop, targetTicks * tick, long);
+  if (risk <= 0n || reward < risk) {
+    throw new Error('Bỏ qua lệnh. Tỷ lệ TP/SL sau phí và trượt giá thấp hơn 1:1.');
+  }
+  const quantityScale = precision(contract.quantityPrecision);
+  const quantityFactor = 10n ** BigInt(quantityScale);
+  const quantity = notional * quantityFactor / quote;
+  if (quantity * UNIT < positiveUnits(contract.tradeMinQuantity) * quantityFactor
+      || quantity * quote < positiveUnits(contract.tradeMinUSDT) * quantityFactor) {
+    throw new Error('Bỏ qua lệnh. Giá trị lệnh thấp hơn mức tối thiểu của hợp đồng BingX.');
   }
   return {
     state: 'awaiting',
@@ -223,13 +277,15 @@ export class ExchangeTrader {
   #reviewed;
   #intrabar;
   #nextQuoteAt = 0;
+  #priceFeed;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false }) {
+    entryFilter, intrabar = false, priceFeed }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
-        || (entryFilter !== undefined && typeof entryFilter !== 'function')) {
+        || (entryFilter !== undefined && typeof entryFilter !== 'function')
+        || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
     }
     this.#client = client;
@@ -240,6 +296,7 @@ export class ExchangeTrader {
     this.#maySubmit = maySubmit;
     this.#entryFilter = entryFilter;
     this.#intrabar = intrabar;
+    this.#priceFeed = priceFeed;
     this.#store = new StateFile(statePath);
 
     const metadata = { version: 1, mode: client.mode, symbol, accountHash: hash(accountIdentity) };
@@ -265,6 +322,10 @@ export class ExchangeTrader {
     if (this.#busy) throw new Error('Chờ hoàn tất vòng xử lý trước khi đóng trạng thái lệnh.');
     if (!this.#closed) this.#store.close();
     this.#closed = true;
+  }
+
+  get canScanFast() {
+    return !this.#state.intent || this.#state.intent.state === 'complete';
   }
 
   async cycle() {
@@ -347,6 +408,12 @@ export class ExchangeTrader {
     return { timestamp, price: Number(quote.price), units };
   }
 
+  #entryQuote() {
+    const streamed = this.#priceFeed?.latest;
+    if (streamed && currentQuote(this.#client.now(), streamed.timestamp)) return streamed;
+    return this.#quote();
+  }
+
   async #reconcile(intent) {
     try {
       return await this.#verifyOrder(intent);
@@ -405,10 +472,12 @@ export class ExchangeTrader {
     const previous = this.#state.intent;
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
 
-    const snapshot = await this.#client.snapshot(this.#symbol, { includeM5: this.#intrabar });
+    const snapshot = await this.#client.snapshot(this.#symbol, {
+      includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
+    });
     const { h4, h1, m15 } = snapshot;
     const signal = this.#intrabar
-      ? evaluateM5(snapshot, await this.#quote(), this.#rewardRisk)
+      ? evaluateM5(snapshot, await this.#entryQuote(), this.#rewardRisk)
       : evaluate(h4, h1, m15, this.#rewardRisk);
     if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
     if (previous && signal.candleTime <= previous.candleTime) {
@@ -416,6 +485,16 @@ export class ExchangeTrader {
     }
     if (!currentSignal(this.#client.now(), signal)) return `${this.#symbol} tín hiệu đã hết hạn.`;
 
+    const fingerprint = this.#entryFilter ? reviewFingerprint(snapshot, signal) : null;
+    let review;
+    if (fingerprint && this.#reviewed && signal.candleTime <= this.#reviewed.candleTime) {
+      if (this.#reviewed.fingerprint !== fingerprint) {
+        return 'Tín hiệu đã thay đổi sau khi AI kiểm tra nến. Bỏ qua tín hiệu.';
+      }
+      review = this.#reviewed;
+      if (!review.approved) return review.message;
+      if (!currentSignal(this.#client.now(), review.signal)) return `${this.#symbol} tín hiệu AI đã hết hạn.`;
+    }
     await this.#checkFlatAccount();
     const contract = await this.#contract();
     const referencePrice = signal.referencePrice ?? m15.at(-1).close;
@@ -423,37 +502,40 @@ export class ExchangeTrader {
     if (!this.#maySubmit()) return 'Đã dừng trước khi kiểm tra tín hiệu bằng AI.';
     if (!currentSignal(this.#client.now(), signal)) return `${this.#symbol} tín hiệu đã hết hạn.`;
 
-    const review = await this.#reviewEntry(snapshot, signal);
+    const reviewedThisCycle = !review;
+    review ??= await this.#reviewEntry(snapshot, signal, fingerprint);
     if (!review.approved) return review.message;
     try {
       if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
-      if (!currentSignal(this.#client.now(), signal)) {
+      if (!currentSignal(this.#client.now(), review.signal)) {
         return `${review.message} Tín hiệu đã hết hạn sau khi kiểm tra bằng AI.`;
       }
-      await this.#checkFlatAccount();
-      return `${review.message} ${await this.#enter(signal, referencePrice, contract, snapshot)}`;
+      if (reviewedThisCycle) await this.#checkFlatAccount();
+      return `${review.message} ${await this.#enter(
+        review.signal, review.signal.referencePrice ?? referencePrice, contract, snapshot,
+      )}`;
     } catch (error) {
       throw new Error(`${review.message} ${error.message}`, { cause: error });
     }
   }
 
-  async #reviewEntry(snapshot, signal) {
+  async #reviewEntry(snapshot, signal, fingerprint) {
     const candidate = { symbol: this.#symbol, snapshot, signal };
-    const fingerprint = hash(JSON.stringify(candidate));
-    if (this.#reviewed && signal.candleTime <= this.#reviewed.candleTime) {
-      if (this.#reviewed.fingerprint === fingerprint) return this.#reviewed;
-      return { approved: false, message: 'Tín hiệu đã thay đổi sau khi AI kiểm tra nến. Bỏ qua tín hiệu.' };
-    }
-
     let approved = false;
+    let approvedSignal = signal;
     let message = 'Bộ lọc AI trả quyết định không hợp lệ. Bỏ qua tín hiệu.';
     try {
       const result = await this.#entryFilter(structuredClone(candidate));
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason);
         if (reason && result.decision === 'approve') {
-          approved = true;
-          message = `AI chấp thuận tín hiệu. ${reason}`;
+          if (signal.observedAt !== undefined && !validAiStop(signal, result.stopLossPrice)) {
+            message = 'AI trả điểm SL sai hướng, thiếu hoặc vượt giới hạn kỹ thuật. Bỏ qua tín hiệu.';
+          } else {
+            approved = true;
+            message = `AI chấp thuận tín hiệu. ${reason}`;
+            if (signal.observedAt !== undefined) approvedSignal = { ...signal, aiStopPrice: result.stopLossPrice };
+          }
         } else if (reason && result.decision === 'skip') {
           message = `AI bỏ qua tín hiệu. ${reason}`;
         }
@@ -461,7 +543,7 @@ export class ExchangeTrader {
     } catch {
       message = 'Bộ lọc AI gặp lỗi. Bỏ qua tín hiệu nến này.';
     }
-    this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message };
+    this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
     return this.#reviewed;
   }
 
@@ -475,7 +557,7 @@ export class ExchangeTrader {
         return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5.`;
       }
     }
-    const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, contract);
+    const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, this.#rewardRisk, contract);
     if (!this.#maySubmit()) return 'Đã dừng trước khi ghi nhận lệnh BingX.';
     const beforeWrite = this.#client.now();
     if (!currentSignal(beforeWrite, signal) || !currentQuote(beforeWrite, quote.timestamp)) {
@@ -500,7 +582,8 @@ export class ExchangeTrader {
       submissionError = error;
     }
     try {
-      return await this.#reconcile(intent);
+      const status = await this.#reconcile(intent);
+      return signal.aiStopPrice === undefined ? status : `${status} SL theo AI: ${intent.stop}.`;
     } catch (error) {
       if (!submissionError) throw error;
       throw new Error(`${error.message} Phản hồi gửi lệnh ${this.#mode}: ${submissionError.message}`);

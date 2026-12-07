@@ -11,7 +11,7 @@ Bot cho hợp đồng vĩnh cửu USDT-M, mặc định `BTC-USDT`. Cần Node.j
 | M15 | Giá đóng trên EMA20 | Giá đóng dưới EMA20 |
 | M5 | EMA20 > EMA50. Nến trước đóng tại hoặc dưới EMA20 và báo giá hiện tại vượt lên EMA20. | EMA20 < EMA50. Nến trước đóng tại hoặc trên EMA20 và báo giá hiện tại rơi xuống dưới EMA20. |
 
-Ở `vst` và `live`, bot dùng nến H4, H1, M15 và M5 đã đóng để tính chỉ báo, rồi dùng báo giá mới để tìm điểm vào trong nến M5 đang chạy. Khi có AI, bot kiểm tra lại điểm vào bằng báo giá mới sau khi AI phản hồi. Tín hiệu M5 hết hạn sau 45 giây kể từ báo giá ban đầu hoặc khi sang nến M5 kế tiếp. Mỗi nến M5 chỉ có thể tạo một lệnh. SL dùng ATR14 và đỉnh hoặc đáy 5 nến M5 đã đóng. Tỷ lệ khoảng cách TP/SL mặc định là 1,5 và có thể chỉnh bằng `--reward-risk`.
+Ở `vst` và `live`, bot dùng nến H4, H1, M15 và M5 đã đóng để tính chỉ báo, rồi dùng báo giá mới để tìm điểm vào trong nến M5 đang chạy. Khi có AI, bot kiểm tra lại điểm vào bằng báo giá mới sau khi AI phản hồi. Tín hiệu M5 hết hạn sau 45 giây kể từ báo giá ban đầu hoặc khi sang nến M5 kế tiếp. Mỗi nến M5 chỉ có thể tạo một lệnh. Bot dùng ATR14 và đỉnh hoặc đáy 5 nến M5 đã đóng để tính giới hạn kỹ thuật cho SL. Tỷ lệ khoảng cách TP/SL mặc định là 1,5 và có thể chỉnh bằng `--reward-risk`.
 
 Chế độ `paper` và lệnh `analyze` dùng quy tắc nến M15 đóng cắt EMA20. Mô phỏng tính SL trên M15 và chưa mô phỏng điểm vào trong nến M5.
 
@@ -65,7 +65,7 @@ Xem phân tích theo dữ liệu thị trường hiện tại mà không gửi l
 npm start -- analyze --symbol BTC-USDT
 ```
 
-Thêm `--ai` để dùng AI trong bot. AI nhận một phần dữ liệu OHLC công khai và tín hiệu LONG hoặc SHORT, bao gồm báo giá trong nến M5 ở VST và live. AI trả về `approve` hoặc `skip` với lý do. Nếu AI bỏ qua, lỗi, trả kết quả không hợp lệ hoặc tín hiệu đã cũ trước lúc gửi lệnh, bot bỏ qua lệnh mới. Bot tiếp tục quản lý và đối soát các lệnh hiện có. Khối lượng và SL/TP do bot tính. Khóa BingX và dữ liệu tài khoản không được gửi sang OpenAI.
+Thêm `--ai` để dùng AI trong bot. AI nhận một phần dữ liệu OHLC công khai và tín hiệu LONG hoặc SHORT, bao gồm báo giá trong nến M5 ở VST và live. AI trả về `approve` hoặc `skip` với lý do. Với tín hiệu M5 được duyệt, AI còn đề xuất mức giá SL cụ thể trong giới hạn kỹ thuật. Bot kiểm tra mức SL theo báo giá mới nhất, làm tròn theo bước giá BingX và tính TP từ khoảng cách tới SL. Bot bỏ qua lệnh nếu SL sai hướng, báo giá đã chạm SL, tín hiệu đã cũ hoặc phản hồi AI lỗi. Bot vẫn đối soát các lệnh hiện có. Khóa BingX và dữ liệu tài khoản không được gửi sang OpenAI.
 
 ```sh
 npm start -- paper --ai --symbol BTC-USDT
@@ -80,7 +80,11 @@ npm start -- vst --ai --symbol BTC-USDT --notional 10
 npm start -- live --ai --confirm-live-orders --symbol BTC-USDT --notional 10
 ```
 
-Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp lệ. `--notional 10` dùng báo giá để tính khối lượng tương ứng với 10 USDT trước khi khớp. Giá khớp lệnh Market có thể khác báo giá. Bot dùng chế độ ký quỹ và đòn bẩy hiện tại trên BingX. VST và live mặc định nghỉ 10 giây giữa các vòng. Thêm `--once` để chạy một vòng và `--poll-seconds` để đổi khoảng nghỉ.
+Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp lệ. `--notional 10` đặt trần giá trị vị thế theo báo giá trước khi khớp. Giá khớp lệnh Market có thể khác báo giá. Bot dùng chế độ ký quỹ và đòn bẩy hiện tại trên BingX.
+
+Bot live nhận báo giá công khai qua WebSocket và có thể kiểm tra lại tín hiệu sau khoảng 2 giây khi có giá mới và không vướng lệnh đang đối soát. Khi WebSocket mất kết nối hoặc chưa có giá mới, bot dùng REST. Báo giá REST mới luôn được dùng để kiểm tra lần cuối trước khi đặt lệnh. VST và vòng REST dự phòng mặc định nghỉ 10 giây. Thêm `--once` để chạy một vòng và `--poll-seconds` để đổi khoảng nghỉ mặc định. [WebSocket BingX](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-ws-market/api-reference.md)
+
+Bot tính khối lượng theo giá trị vị thế trong `--notional`. Bot lọc các lệnh có tỷ lệ TP/SL sau chi phí ước tính thấp hơn 1:1, dùng giả định 5 bps phí taker và 5 bps trượt giá bất lợi cho mỗi lượt vào hoặc thoát. Mô hình chi phí chưa tính funding. Khoản lỗ thực tế phụ thuộc vào giá khớp, điểm SL và chi phí trên sàn. [Phí hợp đồng BingX](https://bingx.com/en/support/articles/360046487573)
 
 Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc lệnh mở. Bot dùng báo giá còn mới, làm tròn giá và khối lượng theo quy cách hợp đồng, kiểm tra mức tối thiểu và gửi lệnh Market kèm SL/TP. Nếu kết quả gửi chưa rõ, bot truy vấn lại theo mã lệnh đã lưu. Bot chặn lệnh mới khi chưa xác minh được vị thế hoặc SL/TP. Khi đó, kiểm tra log và đối chiếu lệnh, vị thế và SL/TP trên giao diện BingX.
 

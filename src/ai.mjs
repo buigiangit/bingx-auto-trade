@@ -20,6 +20,15 @@ const FORMAT = {
     additionalProperties: false,
   },
 };
+const M5_FORMAT = {
+  ...FORMAT,
+  name: 'bingx_m5_trade_review',
+  schema: {
+    ...FORMAT.schema,
+    properties: { ...FORMAT.schema.properties, stopLossPrice: { type: ['number', 'null'] } },
+    required: [...FORMAT.schema.required, 'stopLossPrice'],
+  },
+};
 const INSTRUCTIONS = [
   'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên dữ liệu được cung cấp.',
   'Các nến đã đóng được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
@@ -29,8 +38,15 @@ const INSTRUCTIONS = [
   'Nếu candidate không có timeframe M5, dùng M15 đã đóng để rà soát nhịp hồi.',
   'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
   'Nếu candidate là null, chọn skip và tóm tắt trạng thái các khung mà dữ liệu hỗ trợ.',
-  'Dùng dữ liệu trong yêu cầu, giữ nguyên chiều, khoảng SL và khoảng TP của tín hiệu, và không đề xuất khối lượng.',
+  'Dùng dữ liệu trong yêu cầu, giữ nguyên chiều tín hiệu và không đề xuất khối lượng.',
   'Viết lý do bằng tiếng Việt, tối đa 300 ký tự. Tránh dự đoán chắc chắn về giá hoặc lợi nhuận.',
+].join(' ');
+const M5_STOP_INSTRUCTIONS = [
+  'Khi chọn approve, đề xuất stopLossPrice là một mức giá tuyệt đối dựa vào cấu trúc giá gần nhất trên M5.',
+  'Với LONG, stopLossPrice phải nhỏ hơn referencePrice và không thấp hơn furthestStopPrice.',
+  'Với SHORT, stopLossPrice phải lớn hơn referencePrice và không cao hơn furthestStopPrice.',
+  'Ưu tiên điểm mà nếu giá chạm thì giả thuyết vào lệnh mất hiệu lực. Nếu thiếu điểm phù hợp, chọn skip và đặt stopLossPrice là null.',
+  'Bot tự tính TP theo tỷ lệ lợi nhuận/rủi ro từ khoảng cách tới SL đã chọn.',
 ].join(' ');
 
 export class OpenAIAnalysisError extends Error {
@@ -86,7 +102,11 @@ function marketInput(symbol, snapshot, signal) {
       }
       decisionTime = observedAt;
       m5 = candleRows(snapshot.m5, 24, M5_MS, decisionTime);
-      Object.assign(candidate, { timeframe: 'M5', observedAt, referencePrice });
+      const furthestStopPrice = side === 'LONG' ? referencePrice - stopDistance : referencePrice + stopDistance;
+      if (!Number.isFinite(furthestStopPrice)) {
+        throw new OpenAIAnalysisError('Giới hạn giá SL gửi phân tích AI không hợp lệ.');
+      }
+      Object.assign(candidate, { timeframe: 'M5', observedAt, referencePrice, furthestStopPrice });
     } else if (candleTime !== latest) {
       throw new OpenAIAnalysisError('Tín hiệu gửi phân tích AI không hợp lệ.');
     }
@@ -126,7 +146,7 @@ async function readResponse(response) {
   }
 }
 
-function readDecision(response) {
+function readDecision(response, m5) {
   if (response?.status !== 'completed' || response.error != null || response.incomplete_details != null
       || !Array.isArray(response.output)) {
     throw new OpenAIAnalysisError('OpenAI chưa hoàn tất phân tích.');
@@ -145,7 +165,7 @@ function readDecision(response) {
     throw new OpenAIAnalysisError('OpenAI không trả quyết định phân tích hợp lệ.');
   }
   const decision = JSON.parse(answer.content[0].text);
-  if (decision == null || Object.keys(decision).length !== 2
+  if (decision == null || Object.keys(decision).length !== (m5 ? 3 : 2)
       || !['approve', 'skip'].includes(decision.decision) || typeof decision.reason !== 'string') {
     throw new OpenAIAnalysisError('OpenAI trả quyết định phân tích sai định dạng.');
   }
@@ -153,7 +173,15 @@ function readDecision(response) {
   if (!reason || reason.length > MAX_REASON_CHARS) {
     throw new OpenAIAnalysisError('OpenAI trả lý do phân tích không hợp lệ.');
   }
-  return { decision: decision.decision, reason };
+  const result = { decision: decision.decision, reason };
+  if (m5) {
+    const { stopLossPrice } = decision;
+    if (decision.decision === 'approve' ? !Number.isFinite(stopLossPrice) || stopLossPrice <= 0 : stopLossPrice !== null) {
+      throw new OpenAIAnalysisError('OpenAI trả điểm SL không hợp lệ.');
+    }
+    result.stopLossPrice = stopLossPrice;
+  }
+  return result;
 }
 
 export class OpenAIAnalyzer {
@@ -176,13 +204,14 @@ export class OpenAIAnalyzer {
 
   async analyze({ symbol, snapshot, signal, signalAbort } = {}) {
     const input = marketInput(symbol, snapshot, signal);
+    const m5 = input.candidate?.timeframe === 'M5';
     const body = {
       model: this.#model,
-      instructions: INSTRUCTIONS,
+      instructions: m5 ? `${INSTRUCTIONS} ${M5_STOP_INSTRUCTIONS}` : INSTRUCTIONS,
       input: JSON.stringify(input),
       store: false,
       max_output_tokens: 300,
-      text: { format: FORMAT },
+      text: { format: m5 ? M5_FORMAT : FORMAT },
     };
     if (this.#model === DEFAULT_OPENAI_MODEL) body.reasoning = { effort: 'none' };
     const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -203,7 +232,7 @@ export class OpenAIAnalyzer {
         await response.body?.cancel().catch(() => {});
         throw new OpenAIAnalysisError('OpenAI trả HTTP ' + response.status + ' khi phân tích.');
       }
-      const decision = readDecision(await readResponse(response));
+      const decision = readDecision(await readResponse(response), m5);
       requestSignal.throwIfAborted();
       if (input.candidate === null && decision.decision === 'approve') {
         return { decision: 'skip', reason: 'Chiến lược H4/H1/M15 chưa phát hiện tín hiệu.' };

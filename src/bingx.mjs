@@ -168,12 +168,14 @@ export class BingXClient {
     return this.#clock.serverTime + Math.floor(performance.now() - this.#clock.midpoint);
   }
 
-  async snapshot(symbol, { includeM5 = false } = {}) {
+  async snapshot(symbol, { includeM5 = false, reuseClock = false } = {}) {
     if (typeof symbol !== 'string' || !/^[A-Z0-9]+-USDT$/.test(symbol)) {
       throw new BingXError('Cặp BingX phải có dạng BTC-USDT.');
     }
-    await this.syncClock();
-    const cutoff = this.#clock.serverTime - PUBLICATION_GRACE_MS;
+    if (!reuseClock || !this.#clock || performance.now() - this.#clock.midpoint > CLOCK_MAX_AGE_MS) {
+      await this.syncClock();
+    }
+    const cutoff = (reuseClock ? this.now() : this.#clock.serverTime) - PUBLICATION_GRACE_MS;
     const h4 = await this.#candles('4h', symbol, cutoff);
     const h1 = await this.#candles('1h', symbol, cutoff);
     const m15 = await this.#candles('15m', symbol, cutoff);
