@@ -13,18 +13,27 @@ const KLINES = '/openApi/swap/v3/quote/klines';
 const TRADE_ORDER = '/openApi/swap/v2/trade/order';
 const INTERVAL_MS = { '4h': H4_MS, '1h': H1_MS, '15m': M15_MS };
 const HISTORY = 320;
-const KLINE_SPACING_MS = 1_050;
+const KLINE_SPACING_MS = 1_500;
+const KLINE_BACKOFF_MS = 5_000;
+const KLINE_MAX_WAIT_MS = 10_000;
 const PUBLICATION_GRACE_MS = 3_000;
 const CLOCK_MAX_AGE_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 
 export class BingXError extends Error {
-  constructor(message, { apiCode = null, httpStatus = null } = {}) {
+  constructor(message, { apiCode = null, httpStatus = null, retryAfterMs = null } = {}) {
     super(message);
     this.name = 'BingXError';
     this.apiCode = apiCode;
     this.httpStatus = httpStatus;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function retryAfterMs(header) {
+  if (!header) return null;
+  const delay = /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now();
+  return Number.isFinite(delay) ? Math.max(0, delay) : null;
 }
 
 function asObject(value) {
@@ -41,6 +50,11 @@ function price(value) {
     throw new BingXError('BingX trả giá nến ngoài phạm vi.');
   }
   return number;
+}
+
+function latestClosedOpen(cutoff, interval) {
+  const width = INTERVAL_MS[interval];
+  return cutoff - cutoff % width - width;
 }
 
 function closedCandles(rows, interval, cutoff) {
@@ -62,13 +76,12 @@ function closedCandles(rows, interval, cutoff) {
         || candle.high < Math.max(candle.open, candle.close) || candles.has(row.time)) {
       throw new BingXError('BingX trả dữ liệu nến không nhất quán cho khung ' + interval + '.');
     }
-    candles.set(row.time, candle);
+    candles.set(row.time, Object.freeze(candle));
   }
-  const latestOpen = cutoff - cutoff % width - width;
-  if (!candles.has(latestOpen)) {
+  if (!candles.has(latestClosedOpen(cutoff, interval))) {
     throw new BingXError('BingX chưa có nến ' + interval + ' đã đóng theo giờ máy chủ.');
   }
-  return [...candles.values()].sort((first, second) => first.openTime - second.openTime);
+  return Object.freeze([...candles.values()].sort((first, second) => first.openTime - second.openTime));
 }
 
 function canonicalEntries(params) {
@@ -122,6 +135,8 @@ export class BingXClient {
   #fetch;
   #clock;
   #nextKlineAt = 0;
+  #candleCache = new Map();
+  #klineQueue = Promise.resolve();
 
   constructor({ mode = 'paper', apiKey, secret, fetchImpl = globalThis.fetch } = {}) {
     if (!Object.hasOwn(HOSTS, mode) || typeof fetchImpl !== 'function') {
@@ -165,13 +180,40 @@ export class BingXClient {
     return { h4, h1, m15 };
   }
 
-  async #candles(interval, symbol, cutoff) {
-    const now = performance.now();
-    const next = Math.max(this.#nextKlineAt, now);
-    this.#nextKlineAt = next + KLINE_SPACING_MS;
-    if (next > now) await sleep(Math.ceil(next - now));
-    const rows = await this.publicGet(KLINES, { interval, symbol, limit: HISTORY });
-    return closedCandles(rows, interval, cutoff);
+  #candles(interval, symbol, cutoff) {
+    const load = this.#klineQueue.then(async () => {
+      const latestOpen = latestClosedOpen(cutoff, interval);
+      const cached = this.#candleCache.get(interval);
+      if (cached?.symbol === symbol && cached.latestOpen === latestOpen) return cached.candles;
+
+      const rows = await this.#readKlines({ interval, symbol, limit: HISTORY });
+      const candles = closedCandles(rows, interval, cutoff);
+      this.#candleCache.set(interval, { symbol, latestOpen, candles });
+      return candles;
+    });
+    this.#klineQueue = load.catch(() => {});
+    return load;
+  }
+
+  async #readKlines(params) {
+    for (let attempt = 0; ; attempt++) {
+      const wait = this.#nextKlineAt - performance.now();
+      if (wait > KLINE_MAX_WAIT_MS) {
+        throw new BingXError('BingX đang giới hạn truy vấn nến. Bot sẽ chờ vòng sau.');
+      }
+      if (wait > 0) await sleep(Math.ceil(wait));
+
+      try {
+        return await this.publicGet(KLINES, params);
+      } catch (error) {
+        if (error.apiCode !== 100410 && error.httpStatus !== 429) throw error;
+        const backoff = Math.max(KLINE_BACKOFF_MS * (attempt + 1), error.retryAfterMs ?? 0);
+        this.#nextKlineAt = performance.now() + backoff;
+        if (attempt > 0 || backoff > KLINE_MAX_WAIT_MS) throw error;
+      } finally {
+        this.#nextKlineAt = Math.max(this.#nextKlineAt, performance.now() + KLINE_SPACING_MS);
+      }
+    }
   }
 
   publicGet(path, params = {}) {
@@ -231,7 +273,7 @@ export class BingXClient {
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       throw new BingXError('BingX trả HTTP ' + response.status + ' tại ' + path + '.',
-        { httpStatus: response.status });
+        { httpStatus: response.status, retryAfterMs: retryAfterMs(response.headers.get('Retry-After')) });
     }
     let payload;
     try {
@@ -246,7 +288,9 @@ export class BingXClient {
       throw new BingXError('BingX không trả mã phản hồi hợp lệ tại ' + path + '.');
     }
     if (code !== 0) {
-      throw new BingXError('BingX trả mã ' + code + ' tại ' + path + '.', { apiCode: code });
+      throw new BingXError('BingX trả mã ' + code + ' tại ' + path + '.', {
+        apiCode: code, retryAfterMs: retryAfterMs(response.headers.get('Retry-After')),
+      });
     }
     if (!Object.hasOwn(payload, 'data')) {
       throw new BingXError('BingX không trả dữ liệu tại ' + path + '.');
