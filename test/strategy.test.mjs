@@ -65,6 +65,40 @@ test('an M15 candle must cross the EMA and end at a timeframe boundary', () => {
 });
 
 for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
+  test(`early ${side} accepts a neutral higher timeframe and triggers intrabar at an M15 zone`, () => {
+    const h1 = trend(H1_MS, 100, direction);
+    const data = {
+      h4: trend(H4_MS, 220, direction),
+      h1: trend(H1_MS, 100, 0),
+      m15: trend(M15_MS, 25, 0).map(bar => candle(bar.openTime, 100 + direction * 4)),
+      m5: trend(M5_MS, 60, 0).map((bar, i) =>
+        candle(bar.openTime, 100 + direction * (i === 59 ? 4 : i / 10))),
+    };
+    const quote = { timestamp: CLOSE_TIME + 20_000, price: 100 + direction * 5 };
+    assert.equal(inspectM5(data, quote).code, 'H1_TREND');
+    const pullback = evaluateM5(data, quote, 1.5, 'early');
+    assert.deepEqual(pullback.setup, { kind: 'pullback', level: 100 + direction * 3, h4: side, h1: 'NEUTRAL' });
+    assert.equal(pullback.side, side);
+    assert.equal(pullback.candleTime, CLOSE_TIME);
+    assert.equal(pullback.observedAt, quote.timestamp);
+    assert.equal(pullback.takeDistance, pullback.stopDistance * 1.5);
+
+    const h4 = trend(H4_MS, 220, 0);
+    const breakoutQuote = { ...quote, price: 100 + direction * 5.4 };
+    assert.deepEqual(evaluateM5({ ...data, h4, h1 }, breakoutQuote, 1.5, 'early').setup,
+      { kind: 'breakout', level: quote.price, h4: 'NEUTRAL', h1: side });
+    assert.equal(inspectM5(data, { ...quote, price: 100 + direction * 6 }, 1.5, 'early').code,
+      `M5_BREAKOUT_LATE_${side}`);
+    assert.equal(inspectM5(data, { ...quote, price: 100 + direction * 4 }, 1.5, 'early').code,
+      `M15_SETUP_${side}`);
+    assert.equal(inspectM5({ ...data, h4 }, quote, 1.5, 'early').code, 'NO_HIGHER_TREND');
+    const opposing = { ...data, h1: trend(H1_MS, 100, -direction) };
+    assert.equal(inspectM5(opposing, quote, 1.5, 'early').code, 'H1_DIRECTION');
+    assert.equal(inspectM5({ ...data, m15: data.m15.slice(0, -1) }, quote, 1.5, 'early').code, 'M15_HISTORY');
+  });
+}
+
+for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
   test(`${side} can enter from a ticker crossing during a still-open M5 candle`, () => {
     const data = {
       h4: trend(H4_MS, 220, direction),

@@ -60,6 +60,21 @@ test('AI mode requires an OpenAI key before using the exchange', async () => {
   }
 });
 
+test('early entry accepts its environment flag, requires AI, and allows a strict override', async () => {
+  const args = ['vst', '--notional', '10'];
+  for (const [options, BINGX_ENTRY_MODE, expected] of [
+    [[], 'invalid', /strict hoặc early/],
+    [[], 'early', /early cần --ai/],
+    [['--entry-mode', 'early', '--ai'], 'strict', /OPENAI_API_KEY/],
+    [['--entry-mode', 'strict'], 'early', /BINGX_API_KEY/],
+  ]) {
+    const errors = [];
+    const env = { BINGX_ENTRY_MODE };
+    assert.equal(await run([...args, ...options], { env, err: line => errors.push(line) }), 1);
+    assert.match(errors.join(), expected);
+  }
+});
+
 test('analyze combines public VST candles and OpenAI without BingX credentials', async t => {
   const nextOpen = H4_MS * 130_000;
   const frameWidths = { '4h': H4_MS, '1h': H1_MS, '15m': M15_MS };

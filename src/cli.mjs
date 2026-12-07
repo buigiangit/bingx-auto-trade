@@ -7,7 +7,7 @@ import { BingXClient } from './bingx.mjs';
 import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
 import { BingXPriceFeed } from './price-feed.mjs';
-import { evaluate } from './strategy.mjs';
+import { ENTRY_MODES, evaluate } from './strategy.mjs';
 
 const STREAM_CHECK_INTERVAL_MS = 2_000;
 
@@ -19,12 +19,13 @@ const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   check  --mode vst|live [--symbol BTC-USDT]
   analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
   vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
-         [--reward-risk 1.5] [--poll-seconds 10]
+         [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early]
   live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
-         [--once] [--reward-risk 1.5] [--poll-seconds 10]
+         [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early]
 
 Các lệnh check, vst và live dùng BINGX_API_KEY và BINGX_API_SECRET.
 Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
+Chế độ early cần --ai và có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
 `;
 
 const STATE_OPTIONS = { symbol: { type: 'string' }, state: { type: 'string' } };
@@ -35,7 +36,7 @@ const RUN_OPTIONS = {
   'reward-risk': { type: 'string' },
   'poll-seconds': { type: 'string' },
 };
-const EXCHANGE_OPTIONS = { ...RUN_OPTIONS, notional: { type: 'string' } };
+const EXCHANGE_OPTIONS = { ...RUN_OPTIONS, notional: { type: 'string' }, 'entry-mode': { type: 'string' } };
 const OPTIONS = {
   paper: {
     ...RUN_OPTIONS,
@@ -170,6 +171,9 @@ export async function run(args, {
     const pollSeconds = decimal(values['poll-seconds'] ?? (command === 'paper' ? '30' : '10'),
       'poll-seconds', { min: 10, max: 60 });
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
+    const entryMode = command === 'paper' ? 'strict' : values['entry-mode'] ?? (env.BINGX_ENTRY_MODE?.trim() || 'strict');
+    if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict hoặc early.');
+    if (entryMode === 'early' && !values.ai) throw new Error('Chế độ early cần --ai để duyệt tín hiệu và đặt SL.');
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
     let lastCycleKey;
@@ -202,13 +206,13 @@ export async function run(args, {
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
-        priceFeed,
+        priceFeed, entryMode,
       });
       priceFeed?.start();
       cycle = async () => logCycle(await trader.cycle());
     }
 
-    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''} · ${statePath}`);
+    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'early' ? ' · entry early' : ''} · ${statePath}`);
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;

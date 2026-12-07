@@ -4,6 +4,8 @@ Bot cho hợp đồng vĩnh cửu USDT-M, mặc định `BTC-USDT`. Cần Node.j
 
 ## Chiến lược
 
+Điều kiện của chế độ mặc định `strict`.
+
 | Khung | LONG | SHORT |
 | --- | --- | --- |
 | H4 | Giá đóng > EMA50 > EMA200 | Giá đóng < EMA50 < EMA200 |
@@ -14,6 +16,13 @@ Bot cho hợp đồng vĩnh cửu USDT-M, mặc định `BTC-USDT`. Cần Node.j
 Ở `vst` và `live`, bot dùng nến H4, H1, M15 và M5 đã đóng để tính chỉ báo, rồi dùng báo giá mới để tìm điểm vào trong nến M5 đang chạy. Khi có AI, bot kiểm tra lại điểm vào bằng báo giá mới sau khi AI phản hồi. Tín hiệu M5 hết hạn sau 45 giây kể từ báo giá ban đầu hoặc khi sang nến M5 kế tiếp. Mỗi nến M5 chỉ có thể tạo một lệnh. Bot dùng ATR14 và đỉnh hoặc đáy 5 nến M5 đã đóng để tính giới hạn kỹ thuật cho SL. Tỷ lệ khoảng cách TP/SL mặc định là 1,5 và có thể chỉnh bằng `--reward-risk`.
 
 Chế độ `paper` và lệnh `analyze` dùng quy tắc nến M15 đóng cắt EMA20. Mô phỏng tính SL trên M15 và chưa mô phỏng điểm vào trong nến M5.
+
+Chế độ `early` cho phép xét lệnh khi H4 hoặc H1 có hướng rõ và khung còn lại trung tính hoặc cùng hướng. Bot vẫn chờ khi hai khung ngược nhau hoặc đều trung tính. Đáy và đỉnh của 5 nến M15 đã đóng gần nhất là mức hỗ trợ và kháng cự. Khi EMA20 và EMA50 M5 xác nhận hướng, bot dùng báo giá trong nến M5 đang chạy để xét hai trường hợp.
+
+- **Hồi giá.** Nến M5 trước chạm vùng M15 trong phạm vi 0,35 × ATR14 M15. Giá hiện tại vượt lại EMA20 M5 theo hướng giao dịch.
+- **Phá vùng.** Giá vượt kháng cự khi LONG hoặc xuyên hỗ trợ khi SHORT, trong khoảng tối đa 0,35 × ATR14 M15 tính từ mức phá vỡ.
+
+`early` cần AI duyệt tín hiệu và đề xuất SL. Bot kiểm tra lại cùng điểm vào bằng báo giá mới trước khi đặt lệnh.
 
 ## 1. Chạy mô phỏng
 
@@ -80,6 +89,12 @@ npm start -- vst --ai --symbol BTC-USDT --notional 10
 npm start -- live --ai --confirm-live-orders --symbol BTC-USDT --notional 10
 ```
 
+Chạy chế độ vào sớm trên tài khoản VST.
+
+```sh
+npm start -- vst --ai --symbol BTC-USDT --notional 10 --entry-mode early
+```
+
 Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp lệ. `--notional 10` đặt trần giá trị vị thế theo báo giá trước khi khớp. Giá khớp lệnh Market có thể khác báo giá. Bot dùng chế độ ký quỹ và đòn bẩy hiện tại trên BingX.
 
 Bot live nhận báo giá công khai qua WebSocket và có thể kiểm tra lại tín hiệu sau khoảng 2 giây khi có giá mới và không vướng lệnh đang đối soát. Khi WebSocket mất kết nối hoặc chưa có giá mới, bot dùng REST. Báo giá REST mới luôn được dùng để kiểm tra lần cuối trước khi đặt lệnh. VST và vòng REST dự phòng mặc định nghỉ 10 giây. Thêm `--once` để chạy một vòng và `--poll-seconds` để đổi khoảng nghỉ mặc định. [WebSocket BingX](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-ws-market/api-reference.md)
@@ -101,6 +116,7 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `OPENAI_API_KEY` | API key từ OpenAI Platform |
 | `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
 | `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
+| `BINGX_ENTRY_MODE` | Tùy chọn cho VST và live. Thêm `early` để bật vào sớm. Mặc định `strict` |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
 | `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
