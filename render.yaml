@@ -1,0 +1,28 @@
+services:
+  - type: worker
+    name: bingx-ai-bot
+    runtime: node
+    plan: 0.5c-512mb
+    buildCommand: npm test
+    startCommand: node src/render-worker.mjs
+    autoDeployTrigger: "off"
+    maxShutdownDelaySeconds: 75
+    disk:
+      name: bingx-trade-state
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "^24.0.0"
+      - key: BINGX_API_KEY
+        sync: false
+      - key: BINGX_API_SECRET
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: BINGX_NOTIONAL
+        sync: false
+      - key: BINGX_TRADE_MODE
+        sync: false
+      - key: BINGX_CONFIRM_LIVE_ORDERS
+        sync: false

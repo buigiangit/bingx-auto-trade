@@ -81,6 +81,27 @@ Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp 
 
 Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc lệnh mở. Bot dùng báo giá còn mới, làm tròn giá và khối lượng theo quy cách hợp đồng, kiểm tra mức tối thiểu và gửi lệnh Market kèm SL/TP. Nếu kết quả gửi chưa rõ, bot truy vấn lại theo mã lệnh đã lưu. Bot chặn lệnh mới khi chưa xác minh được vị thế hoặc SL/TP. Khi đó, kiểm tra log và đối chiếu lệnh, vị thế và SL/TP trên giao diện BingX.
 
+## 5. Chạy liên tục trên Render
+
+1. Đẩy `render.yaml` ở thư mục gốc cùng `package.json`, thư mục `src` và thư mục `test` lên GitHub.
+2. Trên Render, chọn **New → Blueprint**, kết nối repo và chọn nhánh đã đẩy. Render đọc `render.yaml` để tạo **Background Worker** trả phí và ổ đĩa gắn tại `/var/data`. Bot lưu trạng thái trên ổ này qua các lần khởi động lại. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Persistent Disks](https://render.com/docs/disks)
+3. Nhập các giá trị khi tạo Blueprint. Nếu cập nhật service đã có, vào mục **Environment** của worker để nhập hoặc thay đổi các biến. [Biến môi trường Render](https://render.com/docs/configure-environment-variables)
+
+| Biến Render Environment | Giá trị |
+| --- | --- |
+| `BINGX_API_KEY` | API key BingX của đúng môi trường bạn chọn |
+| `BINGX_API_SECRET` | Secret key BingX tương ứng |
+| `OPENAI_API_KEY` | API key từ OpenAI Platform |
+| `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
+| `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
+| `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
+| `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
+| `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
+
+Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc định chạy `paper` nếu chưa đặt chế độ. Để chạy thật, đặt `BINGX_TRADE_MODE=live`, `BINGX_CONFIRM_LIVE_ORDERS=true` và số tiền bạn chọn, rồi lưu và triển khai lại. Mở **Logs** để kiểm tra worker đã nhận chế độ và mã hợp đồng. Trước khi chạy worker, dừng bản bot trên máy tính nếu cả hai dùng cùng tài khoản BingX và mã hợp đồng.
+
+Nếu tự tạo worker thay vì dùng Blueprint, đặt **Build Command** là `npm test`, **Start Command** là `node src/render-worker.mjs`, chọn Node.js 24 và gắn Persistent Disk đúng đường dẫn `/var/data`. Worker dừng ngay nếu thiếu ổ đĩa. Khi Render dừng worker bình thường, bot xử lý `SIGTERM` để hoàn tất vòng hiện tại và nhả khóa trạng thái.
+
 ## Trạng thái và kiểm thử
 
 Giữ thư mục `.state` qua các lần khởi động lại. Bot lưu trạng thái riêng cho từng chế độ và mã hợp đồng. `--state` đổi đường dẫn nếu cần lưu trên ổ đĩa khác. Chạy một tiến trình cho mỗi cặp tài khoản và mã hợp đồng, đồng thời dùng lại tệp trạng thái tương ứng. Nếu tiến trình bị tắt cưỡng bức và còn tệp `.lock`, xác nhận tiến trình thực sự đã dừng trước khi xóa tệp `.lock`. Giữ tệp `.json` để bot đối soát lệnh cũ. Trên Windows, Node đồng bộ nội dung tệp trước khi đổi tên, còn đồng bộ thư mục khả dụng trên Linux và macOS.
