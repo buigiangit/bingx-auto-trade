@@ -244,6 +244,7 @@ function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contr
     candleTime: signal.candleTime,
     clientId: clientId(symbol, signal.candleTime),
     side: signal.side,
+    ...(scalp ? { pullbackOpenTime: signal.scalp.pullbackOpenTime } : {}),
     quantity: fixedString(quantity, quantityScale),
     stop: fixedString(stopTicks, priceScale),
     target: fixedString(targetTicks, priceScale),
@@ -266,6 +267,8 @@ function validateIntent(intent, symbol) {
   if (!intent || !['awaiting', 'protected', 'complete'].includes(intent.state)
       || !['LONG', 'SHORT'].includes(intent.side) || millis(intent.candleTime) !== intent.candleTime
       || intent.clientId !== clientId(symbol, intent.candleTime)
+      || (intent.pullbackOpenTime !== undefined
+        && ![intent.candleTime - M5_MS, intent.candleTime - 2 * M5_MS].includes(intent.pullbackOpenTime))
       || ![intent.quantity, intent.stop, intent.target].every((value) => /^\d+(?:\.\d+)?$/.test(value))) {
     throw new Error('Tệp trạng thái lệnh BingX không hợp lệ.');
   }
@@ -638,8 +641,12 @@ export class ExchangeTrader {
 
     const { signal, triggered } = assessment;
     const fingerprint = hash(JSON.stringify({ candleTime: signal.candleTime, side: signal.side, scalp: signal.scalp }));
-    if (this.#state.intent && signal.candleTime <= this.#state.intent.candleTime) {
+    const previous = this.#state.intent;
+    if (previous && signal.candleTime <= previous.candleTime) {
       return '[SCALP_DUPLICATE] Bot đã xử lý tín hiệu của nến M5 này.';
+    }
+    if (previous?.side === signal.side && previous.pullbackOpenTime === signal.scalp.pullbackOpenTime) {
+      return '[SCALP_DUPLICATE] Bot đã xử lý nhịp hồi này ở nến M5 trước.';
     }
     if (!this.#maySubmit() || !currentSignal(this.#client.now(), signal)) return '[SCALP_EXPIRED] Tín hiệu đã hết hạn hoặc bot đã dừng.';
 

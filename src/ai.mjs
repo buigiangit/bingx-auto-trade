@@ -53,7 +53,8 @@ const SCALP_INSTRUCTIONS = [
   'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
   'H1 xác định hướng. Nếu H4 ngược hướng, xét lực nhịp hồi, cấu trúc và vùng cản. Có thể duyệt nếu dữ liệu vẫn ủng hộ một nhịp scalp theo H1.',
-  'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 so với trung vị 20 nến trước.',
+  'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 của nến chạm vùng so với trung vị 20 nến trước đó.',
+  'pullbackOpenTime chỉ nến M5 chạm vùng M15. Nếu có nến M5 mới hơn, kiểm tra giá vẫn giữ được cấu trúc của nhịp hồi đó.',
   'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
   'Nếu triggered là true, giá đã xác nhận điểm kích hoạt. Đánh giá nguy cơ vào khi nhịp chạy đã yếu, dựa trên bid/ask và khoảng còn lại tới TP.',
   'Chọn approve khi giá có khả năng giữ cấu trúc và vùng còn đủ rõ. Khi duyệt, sao chép chính xác một số trong stopChoices vào stopLossPrice.',
@@ -88,13 +89,15 @@ function candleRows(candles, count, interval, decisionTime) {
 
 function scalpInput(symbol, snapshot, signal, latest) {
   const { side, candleTime, observedAt, scalp, allowedStops, indicators, book } = signal;
-  const { h4, h1, level, triggerPrice, barrier, targetPrice, stopPrices } = scalp;
+  const { h4, h1, level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices } = scalp;
   const { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 } = indicators ?? {};
   const features = { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 };
   const { bid, ask } = book ?? {};
   if (!['LONG', 'SHORT'].includes(side) || side !== h1 || !['LONG', 'SHORT', 'NEUTRAL'].includes(h4)
       || !Number.isSafeInteger(observedAt) || observedAt < latest + M15_MS || candleTime !== observedAt - observedAt % M5_MS
       || snapshot.m1?.at(-1)?.openTime !== candleTime - M1_MS || snapshot.m5?.at(-1)?.openTime !== candleTime - M5_MS
+      || ![candleTime - M5_MS, candleTime - 2 * M5_MS].includes(pullbackOpenTime)
+      || !snapshot.m5.some(candle => candle.openTime === pullbackOpenTime)
       || ![level, triggerPrice, barrier, targetPrice, bid, ask].every(value => Number.isFinite(value) && value > 0)
       || ask < bid || !Object.values(features).every(value => Number.isFinite(value) && value >= 0)
       || !Array.isArray(stopPrices) || !Array.isArray(allowedStops) || allowedStops.length < 1 || allowedStops.length > 2
@@ -110,7 +113,7 @@ function scalpInput(symbol, snapshot, signal, latest) {
       m5: candleRows(snapshot.m5, 18, M5_MS, observedAt),
       m1: candleRows(snapshot.m1, 10, M1_MS, candleTime),
     },
-    candidate: { timeframe: 'M1', side, observedAt, h4, h1, level, triggerPrice, barrier, targetPrice,
+    candidate: { timeframe: 'M1', side, observedAt, h4, h1, level, pullbackOpenTime, triggerPrice, barrier, targetPrice,
       triggered: side === 'LONG' ? bid >= triggerPrice : ask <= triggerPrice,
       stopChoices: allowedStops, indicators: features, book: { bid, ask } },
   };

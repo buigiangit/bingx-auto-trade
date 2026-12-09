@@ -83,17 +83,28 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
     return waiting('SCALP_SPREAD', `Bid/ask đang giãn ${display(spread)} USDT.`);
   }
 
-  const pullback = m5Bars.at(-1);
+  const latest = m5Bars.at(-1);
   const near = long ? 'low' : 'high';
   const far = long ? 'high' : 'low';
   const recent = m15Bars.slice(-ZONE_LOOKBACK);
-  const zones = swingLevels(recent, near, -direction)
-    .filter(level => direction * (pullback.close - level) > 0 && Math.abs(pullback[near] - level) <= 0.35 * m15Atr)
-    .sort((a, b) => Math.abs(pullback[near] - a) - Math.abs(pullback[near] - b));
-  const [level] = zones;
-  if (level === undefined) return waiting('SCALP_ZONE', `Chờ nhịp hồi ${side} về vùng M15.`);
+  const zones = swingLevels(recent, near, -direction);
+  let pullback;
+  for (const bar of [latest, m5Bars.at(-2)]) {
+    const [level] = zones.filter(level => direction * (bar.close - level) > 0
+      && direction * (latest.close - level) > 0 && Math.abs(bar[near] - level) <= 0.35 * m15Atr)
+      .sort((a, b) => Math.abs(bar[near] - a) - Math.abs(bar[near] - b));
+    if (level === undefined) continue;
+    const invalidation = (long ? Math.min : Math.max)(bar[near], level);
+    if (bar !== latest && direction * (latest[near] - invalidation) < 0) continue;
+    pullback = { level, invalidation, openTime: bar.openTime };
+    break;
+  }
+  if (!pullback) return waiting('SCALP_ZONE', `Chờ nhịp hồi ${side} về vùng M15 trong 2 nến M5 gần nhất.`);
+  const { level, invalidation, openTime: pullbackOpenTime } = pullback;
 
-  const triggerPrice = (long ? Math.max : Math.min)(...m1Bars.slice(-2).map(candle => candle[far]));
+  const [previousM1, latestM1] = m1Bars.slice(-2);
+  const confirmsRebound = direction * (latestM1.close - previousM1.close) > 0;
+  const triggerPrice = confirmsRebound ? latestM1.close : (long ? Math.max : Math.min)(previousM1[far], latestM1[far]);
   const zoneDistance = direction * (triggerPrice - level);
   if (zoneDistance <= 0 || zoneDistance > 1.5 * m5Atr) {
     return waiting('SCALP_TRIGGER_DISTANCE', `Mức kích hoạt M1 ${display(triggerPrice)} quá xa vùng M15 ${display(level)}.`);
@@ -106,7 +117,6 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
   const targetPrice = display(barrier - direction * 0.05 * m5Atr);
   if (direction * (targetPrice - triggerPrice) <= 0) return waiting('SCALP_TARGET', 'Vùng cản M15 quá sát giá kích hoạt.');
 
-  const invalidation = (long ? Math.min : Math.max)(pullback[near], level);
   const stopPrices = [...new Set([0.05, 0.15].map(buffer => display(invalidation - direction * buffer * m5Atr)))];
   if (stopPrices.some(price => price <= 0) || direction * (triggerQuote - invalidation) <= 0) {
     return waiting('SCALP_INVALIDATED', 'Giá đã xuyên đáy hoặc đỉnh của nhịp hồi.');
@@ -120,14 +130,14 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
     return waiting('SCALP_NEAR_TRIGGER', `Chờ giá tiến gần điểm kích hoạt M1 ${display(triggerPrice)}.`);
   }
 
-  const volume = relativeVolume(m5Bars);
+  const volume = relativeVolume(pullbackOpenTime === latest.openTime ? m5Bars : m5Bars.slice(0, -1));
   if (volume.reason) return waiting('SCALP_VOLUME', volume.reason);
 
   return {
     triggered: direction * (triggerQuote - triggerPrice) >= 0,
     signal: {
       side, candleTime, observedAt: timestamp, referencePrice: entry,
-      scalp: { h4: h4Side, h1: side, level, triggerPrice, barrier, targetPrice, stopPrices },
+      scalp: { h4: h4Side, h1: side, level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices },
       indicators: { ...rsi(m5Bars), atr14M5: display(m5Atr), atr14M15: display(m15Atr),
         ema20M5: display(ema(m5Bars, 20)), ema20H1: display(ema(h1Bars, 20)), ema50H1: display(ema(h1Bars, 50)),
         relativeVolumeM5: display(volume.ratio) },

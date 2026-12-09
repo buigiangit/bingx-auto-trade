@@ -120,7 +120,7 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
 test('scalp sends only the approved stop choices, bid/ask and computed indicators for M1 preapproval', async () => {
   const context = market({
     side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
-    scalp: { h4: 'SHORT', h1: 'LONG', level: 100, triggerPrice: 104, barrier: 112, targetPrice: 111,
+    scalp: { h4: 'SHORT', h1: 'LONG', level: 100, pullbackOpenTime: DECISION_TIME - 2 * M5_MS, triggerPrice: 104, barrier: 112, targetPrice: 111,
       stopPrices: [98.5, 99], private: OMIT },
     allowedStops: [99], book: { bid: 104, ask: 104.1, private: OMIT },
     indicators: { rsi14: 51, previousRsi14: 45, atr14M5: 2, atr14M15: 5, ema20M5: 102,
@@ -136,6 +136,7 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
     assert.doesNotMatch(body.input, new RegExp(OMIT));
     assert.equal(input.candidate.timeframe, 'M1');
     assert.equal(input.candidate.h4, 'SHORT');
+    assert.equal(input.candidate.pullbackOpenTime, DECISION_TIME - 2 * M5_MS);
     assert.deepEqual(input.candidate.stopChoices, [99]);
     assert.equal(input.candidate.indicators.rsi14, 51);
     assert.deepEqual(input.candidate.book, { bid: 104, ask: 104.1 });
@@ -148,6 +149,8 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
   assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
   chosenStop = 98.5;
   await assert.rejects(analyzer.analyze(context), /SL ngoài danh sách/);
+  context.signal.scalp.pullbackOpenTime -= M5_MS;
+  await assert.rejects(analyzer.analyze(context), /Dữ liệu chờ vào lệnh scalp/);
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {
