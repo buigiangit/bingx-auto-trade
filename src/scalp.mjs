@@ -4,6 +4,8 @@ import { atr, closedSegment, ema, trend, H1_MS, H4_MS, M1_MS, M5_MS, M15_MS,
 export const SCALP_APPROVAL_MS = 120_000;
 const RSI_PERIOD = 14;
 const ZONE_LOOKBACK = 24;
+const REVIEW_DISTANCE_ATR = 1;
+const MAX_CHASE_ATR = 0.25;
 
 function waiting(code, reason) {
   return { code, reason };
@@ -99,10 +101,12 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
   if (stopPrices.some(price => price <= 0) || direction * (triggerQuote - invalidation) <= 0) {
     return waiting('SCALP_INVALIDATED', 'Giá đã xuyên đáy hoặc đỉnh của nhịp hồi.');
   }
-  if (direction * (entry - triggerPrice) > 0.25 * m5Atr) {
-    return waiting('SCALP_LATE', `Giá đã đi quá xa điểm kích hoạt M1 ${display(triggerPrice)}.`);
+  const entryDistance = direction * (entry - triggerPrice);
+  const maxChase = MAX_CHASE_ATR * m5Atr;
+  if (entryDistance > maxChase) {
+    return waiting('SCALP_LATE', `Chờ giá hồi về gần điểm kích hoạt M1 ${display(triggerPrice)}. Giá vào ${display(entry)} đã lệch ${display(entryDistance)} USDT, giới hạn ${display(maxChase)} USDT.`);
   }
-  if (direction * (triggerPrice - triggerQuote) > 0.5 * m5Atr) {
+  if (direction * (triggerPrice - triggerQuote) > REVIEW_DISTANCE_ATR * m5Atr) {
     return waiting('SCALP_NEAR_TRIGGER', `Chờ giá tiến gần điểm kích hoạt M1 ${display(triggerPrice)}.`);
   }
 

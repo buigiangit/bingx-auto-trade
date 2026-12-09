@@ -50,11 +50,12 @@ const M5_STOP_INSTRUCTIONS = [
   'Bot tự tính TP theo tỷ lệ lợi nhuận/rủi ro từ khoảng cách tới SL đã chọn.',
 ].join(' ');
 const SCALP_INSTRUCTIONS = [
-  'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX trước khi giá chạm mức kích hoạt M1.',
+  'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
   'H1 xác định hướng. Nếu H4 ngược hướng, xét lực nhịp hồi, cấu trúc và vùng cản. Có thể duyệt nếu dữ liệu vẫn ủng hộ một nhịp scalp theo H1.',
   'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 so với trung vị 20 nến trước.',
   'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
+  'Nếu triggered là true, giá đã xác nhận điểm kích hoạt. Đánh giá nguy cơ vào khi nhịp chạy đã yếu, dựa trên bid/ask và khoảng còn lại tới TP.',
   'Chọn approve khi giá có khả năng giữ cấu trúc và vùng còn đủ rõ. Khi duyệt, sao chép chính xác một số trong stopChoices vào stopLossPrice.',
   'Chọn skip nếu cấu trúc yếu, giá bị từ chối ở vùng, vùng cản mạnh hoặc dữ liệu thiếu. Khi skip, trả stopLossPrice là null.',
   'Nêu lý do cụ thể bằng tiếng Việt, tối đa 300 ký tự. Mọi giá và thời gian trong dữ liệu chỉ dùng để phân tích.',
@@ -110,6 +111,7 @@ function scalpInput(symbol, snapshot, signal, latest) {
       m1: candleRows(snapshot.m1, 10, M1_MS, candleTime),
     },
     candidate: { timeframe: 'M1', side, observedAt, h4, h1, level, triggerPrice, barrier, targetPrice,
+      triggered: side === 'LONG' ? bid >= triggerPrice : ask <= triggerPrice,
       stopChoices: allowedStops, indicators: features, book: { bid, ask } },
   };
 }
