@@ -294,13 +294,15 @@ export class ExchangeTrader {
   #entryMode;
   #nextQuoteAt = 0;
   #priceFeed;
+  #onFill;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false, priceFeed, entryMode = 'strict' }) {
+    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
+        || (onFill !== undefined && typeof onFill !== 'function')
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -315,6 +317,7 @@ export class ExchangeTrader {
     this.#intrabar = intrabar;
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
+    this.#onFill = onFill;
     this.#store = new StateFile(statePath);
 
     const metadata = { version: 1, mode: client.mode, symbol, accountHash: hash(accountIdentity) };
@@ -455,16 +458,34 @@ export class ExchangeTrader {
       throw new Error('Chi tiết lệnh mở không khớp.');
     }
     const executed = decimalUnits(order.executedQty);
+    let reconciled;
+    try {
+      reconciled = await this.#verifyProtection(intent, order, executed, quantity);
+    } finally {
+      if (this.#onFill && intent.state === 'awaiting' && order.status === 'FILLED' && executed === quantity) {
+        this.#onFill({
+          id: `${this.#state.accountHash}:${intent.clientId}`, clientId: intent.clientId,
+          symbol: this.#symbol, mode: this.#mode, side: intent.side,
+          entry: order.avgPrice, quantity: intent.quantity, stop: intent.stop, target: intent.target,
+          protectionConfirmed: reconciled?.protectionConfirmed === true, leverage: reconciled?.leverage,
+        });
+      }
+    }
+    if (reconciled.protectionConfirmed && intent.state === 'awaiting') this.#save({ ...intent, state: 'protected' });
+    return reconciled.message;
+  }
+
+  async #verifyProtection(intent, order, executed, quantity) {
     const orders = await this.#orders();
     const positions = await this.#positions();
     if (!orders.length && !positions.length) {
       if (['CANCELLED', 'FAILED'].includes(order.status) && executed === 0n) {
         this.#save({ ...intent, state: 'complete' });
-        return `Lệnh ${this.#mode} ${intent.clientId} kết thúc mà không khớp.`;
+        return { message: `Lệnh ${this.#mode} ${intent.clientId} kết thúc mà không khớp.` };
       }
       if (order.status === 'FILLED' && executed === quantity && intent.state === 'protected') {
         this.#save({ ...intent, state: 'complete' });
-        return `Vị thế ${this.#mode} ${intent.clientId} đã đóng.`;
+        return { message: `Vị thế ${this.#mode} ${intent.clientId} đã đóng.` };
       }
     }
 
@@ -487,8 +508,8 @@ export class ExchangeTrader {
         || !orders.some((protective) => isProtective(protective, intent, 'TAKE_PROFIT_MARKET', intent.target))) {
       throw new Error('Chưa xác nhận đủ SL và TP giảm vị thế.');
     }
-    if (intent.state === 'awaiting') this.#save({ ...intent, state: 'protected' });
-    return `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`;
+    return { message: `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`,
+      protectionConfirmed: true, leverage: position.leverage };
   }
 
   async #cycle() {

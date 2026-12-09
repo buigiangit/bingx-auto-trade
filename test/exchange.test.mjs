@@ -93,7 +93,7 @@ function makeExchange(t, { mode = 'vst', side = 'LONG', ...options } = {}) {
         { ...common, orderId: '846609596284801025', type: 'TAKE_PROFIT_MARKET', closePosition: 'true',
           stopPrice: JSON.parse(params.takeProfit).stopPrice, origQty: '0' },
       ];
-      this.positions = [{ symbol: SYMBOL, positionSide: side, positionAmt: params.quantity, avgPrice: fillPrice }];
+      this.positions = [{ symbol: SYMBOL, positionSide: side, positionAmt: params.quantity, avgPrice: fillPrice, leverage: 10 }];
     },
   };
   const create = () => new ExchangeTrader({
@@ -104,7 +104,8 @@ function makeExchange(t, { mode = 'vst', side = 'LONG', ...options } = {}) {
 }
 
 test('VST persists a unique LONG intent before POST and verifies exact native protection', async (t) => {
-  const { create, client, state } = makeExchange(t);
+  const fills = [];
+  const { create, client, state } = makeExchange(t, { onFill: fill => fills.push(fill) });
   const trader = create();
   try {
     assert.throws(create, /đang khóa/);
@@ -116,19 +117,27 @@ test('VST persists a unique LONG intent before POST and verifies exact native pr
     });
     assert.equal(JSON.parse(params.takeProfit).stopPrice, 109.9);
     assert.equal(state().intent.state, 'protected');
+    assert.equal(fills.length, 1);
+    assert.deepEqual({ ...fills[0], id: undefined }, {
+      id: undefined, clientId: params.clientOrderId, mode: 'VST', symbol: SYMBOL, side: 'LONG',
+      entry: '102', quantity: '0.2450', stop: '96.8', target: '109.9', protectionConfirmed: true, leverage: 10,
+    });
+    assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
 
     client.orders = [];
     client.positions = [];
     assert.match(await trader.cycle(), /đã đóng/);
     assert.match(await trader.cycle(), /đã xử lý tín hiệu/);
     assert.equal(client.submissions.length, 1);
+    assert.equal(fills.length, 1);
   } finally {
     trader.close();
   }
 });
 
 test('LIVE mock retains uncertain SHORT writes across restarts and never resubmits', async (t) => {
-  const { create, client, state } = makeExchange(t, { mode: 'live', side: 'SHORT' });
+  const fills = [];
+  const { create, client, state } = makeExchange(t, { mode: 'live', side: 'SHORT', onFill: fill => fills.push(fill) });
   client.timeout = true;
   const first = create();
   try {
@@ -143,9 +152,16 @@ test('LIVE mock retains uncertain SHORT writes across restarts and never resubmi
     await assert.rejects(trader.cycle(), /order unknown/);
     assert.equal(client.submissions.length, 1);
     client.fill();
+    client.order.status = 'PARTIALLY_FILLED';
+    assert.equal(fills.length, 0);
+    await assert.rejects(trader.cycle(), /Chưa xác nhận lệnh khớp đủ/);
+    assert.equal(fills.length, 0);
+    client.order.status = 'FILLED';
     delete client.orders[0].reduceOnly;
     await assert.rejects(trader.cycle(), /Chưa xác nhận đủ SL và TP/);
     assert.equal(state().intent.state, 'awaiting');
+    assert.equal(fills[0].protectionConfirmed, false);
+    assert.equal(fills[0].entry, '98');
     client.orders[0].reduceOnly = 'true';
     client.orders[0].origQty = '0';
     await assert.rejects(trader.cycle(), /Chưa xác nhận đủ SL và TP/);
@@ -154,6 +170,7 @@ test('LIVE mock retains uncertain SHORT writes across restarts and never resubmi
     assert.equal(state().intent.stop, '103.2');
     assert.equal(state().intent.target, '90.1');
     assert.equal(client.submissions.length, 1);
+    assert.equal(new Set(fills.map(fill => fill.id)).size, 1);
   } finally {
     trader.close();
   }

@@ -130,12 +130,20 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
 | `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
+| `TELEGRAM_BOT_TOKEN` | Tùy chọn. Token của bot Telegram đã được thêm vào group |
+| `TELEGRAM_CHAT_ID` | Tùy chọn. Chat ID của group Telegram, giữ nguyên dấu trừ |
 
 Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc định chạy `paper` nếu chưa đặt chế độ. Để chạy thật, đặt `BINGX_TRADE_MODE=live`, `BINGX_CONFIRM_LIVE_ORDERS=true` và số tiền bạn chọn, rồi lưu và triển khai lại. Mở **Logs** để kiểm tra worker đã nhận chế độ và mã hợp đồng. Trước khi chạy worker, dừng bản bot trên máy tính nếu cả hai dùng cùng tài khoản BingX và mã hợp đồng.
 
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 
 Trong `scalp`, `[SCALP_ZONE]` là chờ hồi về vùng M15, `[SCALP_COST]` là TP quá gần sau khi tính phí, `[SCALP_AI]` là kết quả AI bỏ qua hoặc gặp lỗi, và `[SCALP_ARMED]` là AI đã duyệt và bot đang chờ giá kích hoạt M1.
+
+### Báo lệnh khớp qua Telegram
+
+Thêm bot Telegram vào group và cấp quyền gửi tin. Thêm cả `TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID` vào **Environment** của worker Render rồi lưu và deploy. Dùng hai biến tương tự trong `.env` nếu chạy trên máy.
+
+Khi BingX xác nhận lệnh mở Market khớp đủ trong `live` hoặc `vst`, worker gửi một thông báo với giá khớp trung bình, khối lượng, SL/TP đã gửi kèm và đòn bẩy do BingX cung cấp. Nếu chưa đối soát được SL/TP, tin nhắn hiển thị trạng thái này. Tin được lưu vào hàng đợi trên ổ đĩa để có thể thử lại. Telegram có thể nhận tin lặp nếu máy chủ đã nhận nhưng kết nối mất trước khi ứng dụng nhận xác nhận. [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage)
 
 Nếu tự tạo worker thay vì dùng Blueprint, đặt **Build Command** là `npm test`, **Start Command** là `node src/render-worker.mjs`, chọn Node.js 24 và gắn Persistent Disk đúng đường dẫn `/var/data`. Worker dừng ngay nếu thiếu ổ đĩa. Khi Render dừng worker bình thường, bot xử lý `SIGTERM` để hoàn tất vòng hiện tại và nhả khóa trạng thái.
 
