@@ -65,6 +65,7 @@ test('early entry accepts its environment flag, requires AI, and allows a strict
   for (const [options, BINGX_ENTRY_MODE, expected] of [
     [[], 'invalid', /strict hoặc early/],
     [[], 'early', /early cần --ai/],
+    [[], 'scalp', /scalp cần --ai/],
     [['--entry-mode', 'early', '--ai'], 'strict', /OPENAI_API_KEY/],
     [['--entry-mode', 'strict'], 'early', /BINGX_API_KEY/],
   ]) {

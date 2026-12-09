@@ -1,4 +1,5 @@
-export const M5_MS = 5 * 60 * 1_000;
+export const M1_MS = 60 * 1_000;
+export const M5_MS = 5 * M1_MS;
 export const M15_MS = 3 * M5_MS;
 export const H1_MS = 4 * M15_MS;
 export const H4_MS = 4 * H1_MS;
@@ -6,7 +7,7 @@ export const H4_MS = 4 * H1_MS;
 export const MIN_H4_CANDLES = 200;
 export const MIN_H1_CANDLES = 50;
 export const MIN_M15_CANDLES = 21;
-export const ENTRY_MODES = Object.freeze(['strict', 'early']);
+export const ENTRY_MODES = Object.freeze(['strict', 'early', 'scalp']);
 const MIN_M5_CANDLES = 50;
 
 const ATR_PERIOD = 14;
@@ -14,7 +15,7 @@ const SWING_PERIOD = 5;
 const SWING_BUFFER_ATR = 0.1;
 const EARLY_ZONE_ATR = 0.35;
 
-function closedSegment(candles, interval, decisionTime) {
+export function closedSegment(candles, interval, decisionTime) {
   const expectedOpen = Math.floor(decisionTime / interval) * interval - interval;
   let left = 0;
   let right = candles.length;
@@ -42,7 +43,7 @@ function emaStep(value, close, period) {
   return value + ((close - value) * 2) / (period + 1);
 }
 
-function ema(candles, period, end = candles.length) {
+export function ema(candles, period, end = candles.length) {
   const firstClose = candles[0].close;
   let changeSum = 0;
   for (let index = 1; index < period; index += 1) {
@@ -55,7 +56,7 @@ function ema(candles, period, end = candles.length) {
   return value;
 }
 
-function trend(candles, fastPeriod, slowPeriod) {
+export function trend(candles, fastPeriod, slowPeriod) {
   const close = candles.at(-1).close;
   const fast = ema(candles, fastPeriod);
   const slow = ema(candles, slowPeriod);
@@ -76,7 +77,7 @@ function trueRange(previous, current) {
   );
 }
 
-function atr(candles) {
+export function atr(candles) {
   let value = 0;
   for (let index = 1; index <= ATR_PERIOD; index += 1) {
     value += trueRange(candles[index - 1], candles[index]);
@@ -191,7 +192,7 @@ export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk 
   if (!Number.isFinite(rewardRisk) || rewardRisk <= 0) {
     throw new RangeError('rewardRisk must be positive and finite');
   }
-  if (!ENTRY_MODES.includes(entryMode)) throw new RangeError('entryMode must be strict or early');
+  if (entryMode !== 'strict' && entryMode !== 'early') throw new RangeError('entryMode must be strict or early');
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(price) || price <= 0) {
     return noEntry('QUOTE_INVALID', 'Báo giá hoặc thời gian báo giá M5 không hợp lệ.');
   }

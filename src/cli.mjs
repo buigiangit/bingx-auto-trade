@@ -19,13 +19,13 @@ const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   check  --mode vst|live [--symbol BTC-USDT]
   analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
   vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
-         [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early]
+         [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
   live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
-         [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early]
+         [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
 
 Các lệnh check, vst và live dùng BINGX_API_KEY và BINGX_API_SECRET.
 Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
-Chế độ early cần --ai và có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
+Chế độ early và scalp cần --ai. Có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
 `;
 
 const STATE_OPTIONS = { symbol: { type: 'string' }, state: { type: 'string' } };
@@ -172,8 +172,8 @@ export async function run(args, {
       'poll-seconds', { min: 10, max: 60 });
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
     const entryMode = command === 'paper' ? 'strict' : values['entry-mode'] ?? (env.BINGX_ENTRY_MODE?.trim() || 'strict');
-    if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict hoặc early.');
-    if (entryMode === 'early' && !values.ai) throw new Error('Chế độ early cần --ai để duyệt tín hiệu và đặt SL.');
+    if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict hoặc early hoặc scalp.');
+    if (entryMode !== 'strict' && !values.ai) throw new Error(`Chế độ ${entryMode} cần --ai để duyệt tín hiệu và đặt SL.`);
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
     let lastCycleKey;
@@ -212,7 +212,7 @@ export async function run(args, {
       cycle = async () => logCycle(await trader.cycle());
     }
 
-    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'early' ? ' · entry early' : ''} · ${statePath}`);
+    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`} · ${statePath}`);
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;

@@ -3,12 +3,14 @@ import { setTimeout as pause } from 'node:timers/promises';
 
 import { OpenAIAnalysisError } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
+import { inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
 import { StateFile } from './state.mjs';
 import { ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
 const TICKER = '/openApi/swap/v1/ticker/price';
+const BOOK_TICKER = `${SWAP}/quote/bookTicker`;
 const POSITION_MODE = '/openApi/swap/v1/positionSide/dual';
 const WORKING_TYPE = 'CONTRACT_PRICE';
 const SIGNAL_AGE_MS = 90_000;
@@ -127,7 +129,7 @@ function currentQuote(now, timestamp) {
 function currentSignal(now, signal) {
   if (signal.observedAt !== undefined) {
     const age = now - signal.observedAt;
-    return age >= -1_000 && age <= M5_SIGNAL_AGE_MS
+    return age >= -1_000 && age <= (signal.scalp ? SCALP_APPROVAL_MS : M5_SIGNAL_AGE_MS)
       && now >= signal.candleTime && now < signal.candleTime + M5_MS;
   }
   const age = now - signal.candleTime - M15_MS;
@@ -184,31 +186,39 @@ function orderParams(intent, symbol) {
 
 function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contract) {
   const long = signal.side === 'LONG';
-  const ref = positiveUnits(referencePrice, 'nearest');
-  const technicalDistance = positiveUnits(signal.stopDistance, 'down');
-  const aiStop = signal.aiStopPrice === undefined ? null : positiveUnits(signal.aiStopPrice, long ? 'up' : 'down');
-  const driftBasis = aiStop === null ? technicalDistance : abs(ref - aiStop);
+  const scalp = signal.scalp !== undefined;
+  const technicalDistance = scalp ? 0n : positiveUnits(signal.stopDistance, 'down');
+  const aiStop = signal.aiStopPrice === undefined ? null : positiveUnits(signal.aiStopPrice, (scalp !== long) ? 'up' : 'down');
   if (aiStop !== null && (long ? quote <= aiStop : quote >= aiStop)) {
     throw new Error('Bỏ qua lệnh. Báo giá hiện tại đã chạm hoặc vượt điểm SL do AI chọn.');
   }
-  if (abs(quote - ref) * 4n > driftBasis) {
-    throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
+  if (!scalp) {
+    const ref = positiveUnits(referencePrice, 'nearest');
+    const driftBasis = aiStop === null ? technicalDistance : abs(ref - aiStop);
+    if (abs(quote - ref) * 4n > driftBasis) {
+      throw new Error('Giá đã lệch quá 25% khoảng dừng lỗ kể từ tín hiệu.');
+    }
   }
 
   const priceScale = precision(contract.pricePrecision);
   const tick = 10n ** BigInt(SCALE - priceScale);
   const stop = aiStop ?? (long ? quote - technicalDistance : quote + technicalDistance);
   if (stop <= 0n) throw new Error('Giá SL ngoài phạm vi.');
-  const rounding = long ? tick - 1n : 0n;
+  const rounding = (scalp !== long) ? tick - 1n : 0n;
   const stopTicks = (stop + rounding) / tick;
   const roundedStop = stopTicks * tick;
   if (aiStop !== null && (long ? roundedStop >= quote : roundedStop <= quote)) {
     throw new Error('Bỏ qua lệnh. Điểm SL do AI chọn quá gần giá hiện tại sau khi làm tròn.');
   }
-  const takeDistance = aiStop === null
-    ? positiveUnits(signal.takeDistance, 'up')
-    : ceilRatio(abs(quote - roundedStop) * positiveUnits(rewardRisk, 'down'), UNIT);
-  const target = long ? quote + takeDistance : quote - takeDistance;
+  let target;
+  if (scalp) {
+    target = positiveUnits(signal.scalp.targetPrice, long ? 'down' : 'up');
+  } else {
+    const takeDistance = aiStop === null
+      ? positiveUnits(signal.takeDistance, 'up')
+      : ceilRatio(abs(quote - roundedStop) * positiveUnits(rewardRisk, 'down'), UNIT);
+    target = long ? quote + takeDistance : quote - takeDistance;
+  }
   if (target <= 0n) throw new Error('Giá TP ngoài phạm vi.');
   const targetTicks = (target + rounding) / tick;
   const low = (long ? stopTicks : targetTicks) * tick;
@@ -291,7 +301,7 @@ export class ExchangeTrader {
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
-        || !ENTRY_MODES.includes(entryMode) || (entryMode === 'early' && (!intrabar || !entryFilter))
+        || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
     }
@@ -396,21 +406,27 @@ export class ExchangeTrader {
     return contract;
   }
 
-  async #quote() {
+  async #quote(book = false) {
     const wait = this.#nextQuoteAt - performance.now();
     if (wait > 0) await pause(Math.ceil(wait));
     let raw;
     try {
-      raw = await this.#client.publicGet(TICKER, { symbol: this.#symbol });
+      raw = await this.#client.publicGet(book ? BOOK_TICKER : TICKER, { symbol: this.#symbol });
     } finally {
       this.#nextQuoteAt = performance.now() + QUOTE_SPACING_MS;
     }
-    const matches = (Array.isArray(raw) ? rows(raw) : [payloadObject(raw)])
+    const matches = (Array.isArray(raw) ? rows(raw) : [payloadObject(raw, book ? 'book_ticker' : undefined)])
       .filter((ticker) => ticker.symbol === this.#symbol);
     if (matches.length !== 1) throw new Error('Không xác nhận được báo giá BingX.');
     const [quote] = matches;
     const timestamp = millis(quote.time);
     if (!currentQuote(this.#client.now(), timestamp)) throw new Error('Báo giá BingX đã cũ.');
+    if (book) {
+      const bidUnits = positiveUnits(quote.bid_price);
+      const askUnits = positiveUnits(quote.ask_price);
+      if (bidUnits > askUnits) throw new Error('Bid/ask BingX bị đảo chiều.');
+      return { timestamp, bid: Number(quote.bid_price), ask: Number(quote.ask_price), bidUnits, askUnits };
+    }
     const units = positiveUnits(quote.price);
     return { timestamp, price: Number(quote.price), units };
   }
@@ -479,12 +495,14 @@ export class ExchangeTrader {
     const previous = this.#state.intent;
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
 
+    const scalp = this.#entryMode === 'scalp';
     let snapshot, quote;
     try {
       snapshot = await this.#client.snapshot(this.#symbol, {
-        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
+        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed), ...(scalp ? { includeM1: true } : {}),
       });
-      if (this.#intrabar) quote = await this.#entryQuote();
+      if (scalp) quote = await this.#quote(true);
+      else if (this.#intrabar) quote = await this.#entryQuote();
     } catch (error) {
       if (!(error instanceof BingXError)) throw error;
       const throttled = error.apiCode === 100410 || error.httpStatus === 429;
@@ -494,6 +512,7 @@ export class ExchangeTrader {
       const code = throttled ? 'MARKET_RATE_LIMIT' : 'MARKET_DATA';
       throw new Error(`[${code}] ${this.#symbol} chưa xét điểm vào. ${reason}`, { cause: error });
     }
+    if (scalp) return this.#scalpCycle(snapshot, quote);
     const { h4, h1, m15 } = snapshot;
     const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode) : null;
     if (assessment?.reason) return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
@@ -538,6 +557,74 @@ export class ExchangeTrader {
     }
   }
 
+  async #scalpCycle(snapshot, quote) {
+    const assessment = inspectScalp(snapshot, quote);
+    if (assessment.reason) {
+      const review = this.#reviewed;
+      if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
+          && ['SCALP_INVALIDATED', 'SCALP_LATE'].includes(assessment.code)) {
+        this.#reviewed = { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` };
+      }
+      return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
+    }
+
+    const { signal, triggered } = assessment;
+    const fingerprint = hash(JSON.stringify({ candleTime: signal.candleTime, side: signal.side, scalp: signal.scalp }));
+    if (this.#state.intent && signal.candleTime <= this.#state.intent.candleTime) {
+      return '[SCALP_DUPLICATE] Bot đã xử lý tín hiệu của nến M5 này.';
+    }
+    if (!this.#maySubmit() || !currentSignal(this.#client.now(), signal)) return '[SCALP_EXPIRED] Tín hiệu đã hết hạn hoặc bot đã dừng.';
+
+    const sameCandle = this.#reviewed?.candleTime === signal.candleTime;
+    if (!sameCandle) {
+      if (triggered) return '[SCALP_UNREVIEWED] Giá đã qua điểm kích hoạt trước khi có AI duyệt.';
+      await this.#checkFlatAccount();
+      const contract = await this.#contract();
+      const spread = quote.askUnits - quote.bidUnits;
+      const long = signal.side === 'LONG';
+      const trigger = positiveUnits(signal.scalp.triggerPrice, long ? 'up' : 'down');
+      const estimatedEntry = long ? trigger + spread : trigger - spread;
+      const allowedStops = signal.scalp.stopPrices.filter(aiStopPrice => {
+        try {
+          plan(this.#symbol, signal.referencePrice, { ...signal, aiStopPrice }, estimatedEntry,
+            this.#notional, this.#rewardRisk, contract);
+          return true;
+        } catch (error) {
+          if (!/Tỷ lệ TP\/SL|Không thể làm tròn SL và TP/.test(error.message)) throw error;
+          return false;
+        }
+      });
+      if (!allowedStops.length) return '[SCALP_COST] Khoảng tới vùng cản không đủ tỷ lệ TP/SL 1:1 sau phí và trượt giá.';
+      const now = this.#client.now();
+      if (!this.#maySubmit() || !currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
+        return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
+      }
+      const review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint);
+      return review.approved ? `[SCALP_ARMED] ${review.message} Chờ giá kích hoạt M1 ở ${signal.scalp.triggerPrice}.` : `[SCALP_AI] ${review.message}`;
+    }
+
+    const review = this.#reviewed;
+    if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
+    if (!review.approved) return `[SCALP_AI] ${review.message}`;
+    if (!currentSignal(this.#client.now(), review.signal)) return '[SCALP_EXPIRED] Phê duyệt AI đã hết hạn.';
+    if (!triggered) return `[SCALP_ARMED] ${review.message} Chờ giá kích hoạt M1 ở ${signal.scalp.triggerPrice}.`;
+
+    await this.#checkFlatAccount();
+    const contract = await this.#contract();
+    await this.#client.syncClock();
+    const fresh = await this.#quote(true);
+    const confirmed = inspectScalp(snapshot, fresh);
+    if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
+      if (['SCALP_INVALIDATED', 'SCALP_LATE'].includes(confirmed.code)) {
+        this.#reviewed = { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` };
+      }
+      return `[SCALP_RECHECK] ${confirmed.reason ?? 'Báo giá mới chưa xác nhận điểm kích hoạt đã duyệt.'}`;
+    }
+    const executable = signal.side === 'LONG' ? fresh.askUnits : fresh.bidUnits;
+    const intent = plan(this.#symbol, signal.referencePrice, review.signal, executable, this.#notional, this.#rewardRisk, contract);
+    return this.#submit(intent, review.signal, fresh.timestamp);
+  }
+
   async #reviewEntry(snapshot, signal, fingerprint) {
     const candidate = { symbol: this.#symbol, snapshot, signal };
     let approved = false;
@@ -548,7 +635,9 @@ export class ExchangeTrader {
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason);
         if (reason && result.decision === 'approve') {
-          const problem = signal.observedAt === undefined ? null : aiStopProblem(signal, result.stopLossPrice);
+          const problem = signal.scalp
+            ? (signal.allowedStops.includes(result.stopLossPrice) ? null : 'ngoài các mức đã kiểm tra')
+            : (signal.observedAt === undefined ? null : aiStopProblem(signal, result.stopLossPrice));
           if (problem) {
             message = `AI trả điểm SL ${problem}. Bỏ qua tín hiệu.`;
           } else {
@@ -582,9 +671,13 @@ export class ExchangeTrader {
       }
     }
     const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, this.#rewardRisk, contract);
+    return this.#submit(intent, signal, quote.timestamp);
+  }
+
+  async #submit(intent, signal, quoteTimestamp) {
     if (!this.#maySubmit()) return 'Đã dừng trước khi ghi nhận lệnh BingX.';
     const beforeWrite = this.#client.now();
-    if (!currentSignal(beforeWrite, signal) || !currentQuote(beforeWrite, quote.timestamp)) {
+    if (!currentSignal(beforeWrite, signal) || !currentQuote(beforeWrite, quoteTimestamp)) {
       return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi ghi nhận lệnh.`;
     }
     this.#save(intent);
@@ -594,7 +687,7 @@ export class ExchangeTrader {
       this.#save({ ...intent, state: 'complete' });
       return 'Đã dừng trước khi gửi lệnh BingX.';
     }
-    if (!currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
+    if (!currentSignal(now, signal) || !currentQuote(now, quoteTimestamp)) {
       this.#save({ ...intent, state: 'complete' });
       return `${this.#symbol} tín hiệu hoặc báo giá đã hết hạn trước khi gửi.`;
     }
