@@ -200,7 +200,7 @@ export async function run(args, {
       log(message);
     };
     const ai = values.ai ? openAI(env) : null;
-    const entryFilter = ai ? context => ai.analyzer.analyze({ ...context, signalAbort: signal }) : undefined;
+    const entryFilter = ai ? (context, { onRequest } = {}) => ai.analyzer.analyze({ ...context, signalAbort: signal, onRequest }) : undefined;
     let cycle;
     if (command === 'paper') {
       const client = new BingXClient({ mode: 'paper' });
@@ -220,7 +220,7 @@ export async function run(args, {
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
-        priceFeed, entryMode, onFill: telegram?.record,
+        priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
         momentumLog: entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true' ? log : undefined,
       });
       telegram?.start();
