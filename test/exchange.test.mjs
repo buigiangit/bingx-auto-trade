@@ -120,7 +120,7 @@ test('VST persists a unique LONG intent before POST and verifies exact native pr
     assert.equal(fills.length, 1);
     assert.deepEqual({ ...fills[0], id: undefined }, {
       id: undefined, clientId: params.clientOrderId, mode: 'VST', symbol: SYMBOL, side: 'LONG',
-      entry: '102', quantity: '0.2450', stop: '96.8', target: '109.9', protectionConfirmed: true, leverage: 10,
+      entry: '102', quantity: '0.2450', stop: '96.8', target: '109.9', protectionConfirmed: true,
     });
     assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
 

@@ -467,7 +467,7 @@ export class ExchangeTrader {
           id: `${this.#state.accountHash}:${intent.clientId}`, clientId: intent.clientId,
           symbol: this.#symbol, mode: this.#mode, side: intent.side,
           entry: order.avgPrice, quantity: intent.quantity, stop: intent.stop, target: intent.target,
-          protectionConfirmed: reconciled?.protectionConfirmed === true, leverage: reconciled?.leverage,
+          protectionConfirmed: reconciled?.protectionConfirmed === true,
         });
       }
     }
@@ -509,7 +509,7 @@ export class ExchangeTrader {
       throw new Error('Chưa xác nhận đủ SL và TP giảm vị thế.');
     }
     return { message: `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`,
-      protectionConfirmed: true, leverage: position.leverage };
+      protectionConfirmed: true };
   }
 
   async #cycle() {

@@ -12,10 +12,10 @@ const fill = { id: `account:${ID}`, clientId: ID, symbol: 'BTC-USDT', side: 'LON
   leverage: 10, entry: '47421.000', stop: '47280.0', target: '47650.0', quantity: '0.0020', protectionConfirmed: true };
 
 test('formats actual market fill and shows an accurate protection status', () => {
-  assert.match(formatFill(fill), /^🟢 LONG Market  #BTC x10\n\n👉 Entry: 47421 USDT/);
+  assert.match(formatFill(fill), /^🟢 LONG Market  #BTC\n\n👉 Entry: 47421 USDT/);
   assert.match(formatFill(fill), /👉 Stoploss: 47280 USDT\n\n👉 TP: 47650 USDT/);
   assert.match(formatFill(fill), /Đã khớp 0\.002 BTC · BingX LIVE\n✅ SL\/TP đã xác nhận/);
-  const short = formatFill({ ...fill, side: 'SHORT', leverage: undefined, protectionConfirmed: false });
+  const short = formatFill({ ...fill, side: 'SHORT', protectionConfirmed: false });
   assert.match(short, /^🔴 SHORT Market  #BTC\n/);
   assert.match(short, /đang được đối soát/);
 });

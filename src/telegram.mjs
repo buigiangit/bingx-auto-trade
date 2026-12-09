@@ -20,15 +20,13 @@ export function formatFill(fill) {
     throw new Error('Thông tin lệnh khớp không hợp lệ.');
   }
   const base = symbol.slice(0, -5);
-  const leverage = Number(fill.leverage);
-  const multiplier = Number.isSafeInteger(leverage) && leverage > 0 ? ` x${leverage}` : '';
   const entry = decimal(fill.entry);
   const stop = decimal(fill.stop);
   const target = decimal(fill.target);
   const quantity = decimal(fill.quantity);
   const protection = protectionConfirmed ? '✅ SL/TP đã xác nhận' : '⚠️ SL/TP gửi kèm · BingX đang được đối soát';
   return [
-    `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}${multiplier}`,
+    `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}`,
     '', `👉 Entry: ${entry} USDT`, '', `👉 Stoploss: ${stop} USDT`, '', `👉 TP: ${target} USDT`, '',
     `📌 Đã khớp ${quantity} ${base} · BingX ${mode}`, protection, `Mã lệnh ${clientId}`,
   ].join('\n');
