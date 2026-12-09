@@ -11,6 +11,7 @@ import { ENTRY_MODES, evaluate } from './strategy.mjs';
 import { makeTelegramNotifier } from './telegram.mjs';
 
 const STREAM_CHECK_INTERVAL_MS = 2_000;
+const VST_TEST_RECONCILE_MS = 12_000;
 
 const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   paper  [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
@@ -21,10 +22,11 @@ const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
   vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
          [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
+  vst-test --confirm-vst-test-order --notional USDT [--side long|short] [--symbol BTC-USDT] [--state PATH]
   live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
          [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
 
-Các lệnh check, vst và live dùng BINGX_API_KEY và BINGX_API_SECRET.
+Các lệnh check, vst, vst-test và live dùng BINGX_API_KEY và BINGX_API_SECRET.
 Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
 Chế độ early và scalp cần --ai. Có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
 `;
@@ -53,6 +55,8 @@ const OPTIONS = {
     symbol: { type: 'string' }, mode: { type: 'string' }, 'reward-risk': { type: 'string' },
   },
   vst: EXCHANGE_OPTIONS,
+  'vst-test': { ...STATE_OPTIONS, notional: { type: 'string' }, side: { type: 'string' },
+    'confirm-vst-test-order': { type: 'boolean' } },
   live: { ...EXCHANGE_OPTIONS, 'confirm-live-orders': { type: 'boolean' } },
 };
 
@@ -145,7 +149,9 @@ export async function run(args, {
     if (new Set(tokens.map(t => t.name)).size !== tokens.length) throw new Error('Tham số bị lặp.');
     const symbol = (values.symbol ?? 'BTC-USDT').trim().toUpperCase();
     if (!/^[A-Z0-9]{1,30}-USDT$/.test(symbol)) throw new Error('--symbol cần có dạng BTC-USDT.');
-    const statePath = values.state ?? `.state/bingx-${command === 'status' ? 'paper' : command}-${symbol}.json`;
+    const vstTest = command === 'vst-test';
+    const mode = command === 'status' ? 'paper' : vstTest ? 'vst' : command;
+    const statePath = values.state ?? `.state/bingx-${mode}-${symbol}.json`;
     if (command === 'status') {
       out(JSON.stringify(PaperTrader.readStatus(statePath, symbol)));
       return 0;
@@ -156,6 +162,12 @@ export async function run(args, {
     }
     if (command === 'live' && values['confirm-live-orders'] !== true) {
       throw new Error('Chế độ live cần --confirm-live-orders.');
+    }
+    let testSide;
+    if (vstTest) {
+      if (values['confirm-vst-test-order'] !== true) throw new Error('Lệnh vst-test cần --confirm-vst-test-order.');
+      testSide = (values.side ?? 'long').toUpperCase();
+      if (!['LONG', 'SHORT'].includes(testSide)) throw new Error('Dùng --side long hoặc --side short.');
     }
     const rewardRisk = decimal(values['reward-risk'] ?? '1.5', 'reward-risk', { exclusiveMin: true });
     if (command === 'analyze') {
@@ -172,7 +184,7 @@ export async function run(args, {
     const pollSeconds = decimal(values['poll-seconds'] ?? (command === 'paper' ? '30' : '10'),
       'poll-seconds', { min: 10, max: 60 });
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
-    const entryMode = command === 'paper' ? 'strict' : values['entry-mode'] ?? (env.BINGX_ENTRY_MODE?.trim() || 'strict');
+    const entryMode = command === 'paper' || vstTest ? 'strict' : values['entry-mode'] ?? (env.BINGX_ENTRY_MODE?.trim() || 'strict');
     if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict hoặc early hoặc scalp.');
     if (entryMode !== 'strict' && !values.ai) throw new Error(`Chế độ ${entryMode} cần --ai để duyệt tín hiệu và đặt SL.`);
 
@@ -202,15 +214,30 @@ export async function run(args, {
     } else {
       decimal(values.notional, 'notional', { exclusiveMin: true });
       const creds = credentials(env);
-      const client = new BingXClient({ mode: command, ...creds });
+      const client = new BingXClient({ mode, ...creds });
       if (command === 'live' && !values.once) priceFeed = new BingXPriceFeed(symbol);
       telegram = makeTelegramNotifier({ env, statePath, log });
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record,
+        momentumLog: entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true' ? log : undefined,
       });
       telegram?.start();
+      if (vstTest) {
+        const deadline = Date.now() + VST_TEST_RECONCILE_MS;
+        for (;;) {
+          try {
+            const result = await trader.testVstFill(testSide);
+            log(`[VST_TEST] ${result.message}`);
+            return result.confirmed ? 0 : 1;
+          } catch (error) {
+            if (trader.canScanFast || Date.now() >= deadline || signal.aborted) throw error;
+            // A saved pending intent makes subsequent calls reconcile without submitting another order.
+            await pause(1_000, undefined, { signal });
+          }
+        }
+      }
       priceFeed?.start();
       cycle = async () => logCycle(await trader.cycle());
     }

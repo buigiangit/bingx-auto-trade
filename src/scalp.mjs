@@ -15,7 +15,7 @@ function display(price) {
   return Number(price.toPrecision(8));
 }
 
-function rsi(candles) {
+export function rsi(candles) {
   let gain = 0;
   let loss = 0;
   let previous = 50;
@@ -31,7 +31,7 @@ function rsi(candles) {
   return { rsi14: display(current), previousRsi14: display(previous) };
 }
 
-function swingLevels(candles, field, direction) {
+export function swingLevels(candles, field, direction) {
   return candles.slice(2, -2).flatMap((candle, index) => {
     const price = candle[field];
     const window = candles.slice(index, index + 5);
@@ -40,6 +40,16 @@ function swingLevels(candles, field, direction) {
       && window.slice(3).some(other => direction * (price - other[field]) > 0);
     return isSwing ? [price] : [];
   });
+}
+
+export function relativeVolume(candles) {
+  const volumes = candles.slice(-21).map(candle => candle.volume);
+  if (volumes.length < 21 || volumes.some(value => !Number.isFinite(value) || value < 0)) {
+    return { reason: 'Chưa đủ khối lượng nến M5 để AI đánh giá.' };
+  }
+  const history = volumes.slice(0, -1).sort((a, b) => a - b);
+  const median = (history[9] + history[10]) / 2;
+  return median > 0 ? { ratio: volumes.at(-1) / median } : { reason: 'Khối lượng tham chiếu M5 bằng 0.' };
 }
 
 /** Find a pullback from closed candles. Only the bid/ask can activate it. */
@@ -110,13 +120,8 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
     return waiting('SCALP_NEAR_TRIGGER', `Chờ giá tiến gần điểm kích hoạt M1 ${display(triggerPrice)}.`);
   }
 
-  const volumes = m5Bars.slice(-21).map(candle => candle.volume);
-  if (volumes.some(value => !Number.isFinite(value) || value < 0)) {
-    return waiting('SCALP_VOLUME', 'Chưa đủ khối lượng nến M5 để AI đánh giá.');
-  }
-  const history = volumes.slice(0, -1).sort((a, b) => a - b);
-  const median = (history[9] + history[10]) / 2;
-  if (!(median > 0)) return waiting('SCALP_VOLUME', 'Khối lượng tham chiếu M5 bằng 0.');
+  const volume = relativeVolume(m5Bars);
+  if (volume.reason) return waiting('SCALP_VOLUME', volume.reason);
 
   return {
     triggered: direction * (triggerQuote - triggerPrice) >= 0,
@@ -125,7 +130,7 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
       scalp: { h4: h4Side, h1: side, level, triggerPrice, barrier, targetPrice, stopPrices },
       indicators: { ...rsi(m5Bars), atr14M5: display(m5Atr), atr14M15: display(m15Atr),
         ema20M5: display(ema(m5Bars, 20)), ema20H1: display(ema(h1Bars, 20)), ema50H1: display(ema(h1Bars, 50)),
-        relativeVolumeM5: display(volumes.at(-1) / median) },
+        relativeVolumeM5: display(volume.ratio) },
       book: { bid, ask },
     },
   };
