@@ -201,6 +201,10 @@ export async function run(args, {
     };
     const ai = values.ai ? openAI(env) : null;
     const entryFilter = ai ? (context, { onRequest } = {}) => ai.analyzer.analyze({ ...context, signalAbort: signal, onRequest }) : undefined;
+    const useAiDirection = entryMode === 'scalp' && env.BINGX_SCALP_AI_DIRECTION?.trim() === 'true';
+    const directionFilter = useAiDirection
+      ? (context, { onRequest }) => ai.analyzer.analyzeDirection({ ...context, signalAbort: signal, onRequest })
+      : undefined;
     let cycle;
     if (command === 'paper') {
       const client = new BingXClient({ mode: 'paper' });
@@ -219,7 +223,7 @@ export async function run(args, {
       telegram = makeTelegramNotifier({ env, statePath, log });
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
-        notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
+        notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
         momentumLog: entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true' ? log : undefined,
       });
@@ -242,7 +246,7 @@ export async function run(args, {
       cycle = async () => logCycle(await trader.cycle());
     }
 
-    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`} · ${statePath}`);
+    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`}${useAiDirection ? ' · AI chọn hướng' : ''} · ${statePath}`);
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;

@@ -149,10 +149,47 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
     }) }]));
   } });
   assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
+  context.signal.scalp.h1 = 'SHORT';
+  await assert.rejects(analyzer.analyze(context), /Dữ liệu chờ vào lệnh scalp/);
+  context.signal.scalp.directionSource = 'AI';
+  assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
   chosenStop = 98.5;
   await assert.rejects(analyzer.analyze(context), /SL ngoài danh sách/);
   context.signal.scalp.pullbackOpenTime -= M5_MS;
   await assert.rejects(analyzer.analyze(context), /Dữ liệu chờ vào lệnh scalp/);
+});
+
+test('AI direction reviews closed candles with a separate LONG/SHORT/WAIT schema', async () => {
+  const series = (width, count) => Array.from({ length: count + 1 }, (_, index) => ({
+    openTime: DECISION_TIME - (count - index) * width,
+    open: 100 + index, low: 99 + index, high: 102 + index, close: 101 + index, volume: 100, private: OMIT,
+  }));
+  const snapshot = { h4: series(H4_MS, 220), h1: series(H1_MS, 60), m15: series(M15_MS, 35), m5: series(M5_MS, 60) };
+  let requests = 0;
+  let starts = 0;
+  let direction = 'SHORT';
+  const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async (_url, request) => {
+    requests++;
+    assert.equal(requests, starts);
+    const body = JSON.parse(request.body);
+    const input = JSON.parse(body.input);
+    assert.equal(body.text.format.name, 'bingx_scalp_direction');
+    assert.deepEqual(body.text.format.schema.properties.direction.enum, ['LONG', 'SHORT', 'WAIT']);
+    assert.equal(input.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
+    assert.equal(input.candles.m15.at(-1)[0], DECISION_TIME - M15_MS);
+    assert.equal(input.indicators.h1Trend, 'LONG');
+    assert.equal(input.indicators.relativeVolumeM5, 1);
+    assert.doesNotMatch(body.input, new RegExp(OMIT));
+    return Response.json(message([{ type: 'output_text', text: JSON.stringify({ direction, reason: 'Cấu trúc M15 đổi hướng.' }) }]));
+  } });
+  const context = { symbol: 'BTC-USDT', snapshot, candleTime: DECISION_TIME, onRequest: () => starts++ };
+  assert.deepEqual(await analyzer.analyzeDirection(context), { direction: 'SHORT', reason: 'Cấu trúc M15 đổi hướng.' });
+  direction = 'WAIT';
+  assert.equal((await analyzer.analyzeDirection(context)).direction, 'WAIT');
+  direction = 'BUY';
+  await assert.rejects(analyzer.analyzeDirection(context), /hướng scalp sai định dạng/);
+  await assert.rejects(analyzer.analyzeDirection({ ...context, snapshot: { ...snapshot, m15: [] } }), /Thiếu lịch sử M15/);
+  assert.equal(starts, 3);
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {

@@ -28,6 +28,8 @@ Chế độ `scalp` dùng EMA20 và EMA50 H1 để chọn LONG hoặc SHORT. H4 
 
 Hai nến M1 đã đóng cuối nến M5 trước xác định mức kích hoạt. Nếu giá đóng M1 mới nhất tăng so với nến trước cho LONG, hoặc giảm cho SHORT, bot có thể dùng chính mức đóng đó để xét vào sớm. Các trường hợp còn lại dùng đỉnh hoặc đáy của cả hai nến M1. OpenAI nhận RSI14 M5, ATR14 M5/M15, EMA, khối lượng tương đối và bid/ask khi giá còn cách mức kích hoạt tối đa 1 ATR M5 hoặc vừa vượt mức đó trong phạm vi cho phép.
 
+Đặt `BINGX_SCALP_AI_DIRECTION=true` nếu muốn OpenAI chọn hướng ngay từ đầu. AI nhận nến H4, H1, M15 và M5 đã đóng cùng EMA, RSI, ATR và khối lượng tương đối, rồi trả `LONG`, `SHORT` hoặc `WAIT`. Kết quả được dùng trong nến M15 hiện tại. Khi lỗi, bot chờ ít nhất 60 giây trước khi thử lại trong cùng nến. Khi có hướng, bot mới xét vùng M15 và kích hoạt M1 theo hướng đó, sau đó vẫn cần AI duyệt điểm vào và chọn SL. Bước chọn hướng tạo thêm lượt gọi OpenAI, thường một lần mỗi nến M15 khi bot quét cơ hội.
+
 AI chọn SL từ các mức sau đỉnh hoặc đáy của nhịp hồi đã qua kiểm tra phí. TP nằm trước vùng cản M15 kế tiếp. Tỷ lệ TP/SL ước tính sau phí và trượt giá phải đạt ít nhất 1:1. `--reward-risk` áp dụng cho `strict` và `early`. Phê duyệt scalp có hiệu lực tối đa 120 giây và hết hạn khi sang nến M5 mới. Bot dùng bid để xác nhận LONG và ask để xác nhận SHORT. Giá vào được phép vượt mức kích hoạt tối đa 0,25 ATR M5. Nếu vượt quá, bot chờ giá hồi về phạm vi cho phép. Trước khi đặt lệnh, bot kiểm tra lại giá có thể khớp, spread, độ lệch so với điểm kích hoạt và tỷ lệ TP/SL sau phí.
 
 ## 1. Chạy mô phỏng
@@ -141,6 +143,7 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
 | `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
 | `BINGX_ENTRY_MODE` | Tùy chọn cho VST và live. Chọn `early` để vào sớm M5 hoặc `scalp` để dùng OpenAI duyệt trước và kích hoạt M1. Mặc định `strict` |
+| `BINGX_SCALP_AI_DIRECTION` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để OpenAI chọn LONG, SHORT hoặc WAIT trước bước tìm điểm vào |
 | `BINGX_MOMENTUM_SHADOW` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để ghi điểm breakout khi worker quét điểm vào |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
@@ -160,7 +163,9 @@ Trong **Logs**, tìm `AI_` để xem các lượt đánh giá của OpenAI trong
 - `[AI_APPROVE]` ghi lý do AI duyệt và mức SL đã qua kiểm tra nếu có. Bot tiếp tục kiểm tra giá, tài khoản và điều kiện đặt lệnh.
 - `[AI_SKIP]` ghi lý do AI từ chối tín hiệu. `[AI_INVALID]` ghi lý do bot loại quyết định hoặc điểm SL. `[AI_ERROR]` ghi lỗi gọi API hoặc xử lý phản hồi.
 
-`[SCALP_ZONE]` và `[SCALP_COST]` là điều kiện được kiểm tra trước bước gọi AI. `[SCALP_RECHECK]` cho biết báo giá mới chưa xác nhận điểm vào đã duyệt.
+`[SCALP_ZONE]` và `[SCALP_COST]` là điều kiện được kiểm tra trước lượt AI duyệt điểm vào. `[SCALP_RECHECK]` cho biết báo giá mới chưa xác nhận điểm vào đã duyệt.
+
+Khi bật AI chọn hướng, tìm `AI_DIRECTION_` để xem lần gửi yêu cầu và lý do của kết quả `LONG`, `SHORT` hoặc `WAIT`. `AI_DIRECTION_ERROR` báo lỗi và `AI_DIRECTION_EXPIRED` báo phản hồi hoặc báo giá đã sang nến M15 khác. Các log `AI_APPROVE` và `AI_SKIP` áp dụng cho bước kiểm tra điểm vào sau đó.
 
 ### Quan sát breakout theo khối lượng
 

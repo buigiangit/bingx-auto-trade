@@ -361,6 +361,98 @@ function scalpMarket(client, direction, scenario) {
   };
 }
 
+test('AI chooses SHORT before scalp entry review even when the local H1 points LONG', async t => {
+  const stages = [];
+  const { create, client } = makeExchange(t, { side: 'SHORT', intrabar: true, entryMode: 'scalp',
+    async directionFilter({ symbol, candleTime }) {
+      assert.equal(symbol, SYMBOL);
+      assert.equal(candleTime, CLOSE_TIME);
+      stages.push('direction');
+      return { direction: 'SHORT', reason: 'M15 quay đầu.' };
+    },
+    async entryFilter({ signal }) {
+      stages.push('entry');
+      assert.equal(signal.side, 'SHORT');
+      assert.equal(signal.scalp.h1, 'LONG');
+      assert.equal(signal.scalp.directionSource, 'AI');
+      return { decision: 'approve', reason: 'Giữ vùng.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, -1);
+  client.snapshot = async () => ({ ...scalpSnapshot(-1), h1: snapshot(1).h1 });
+  client.book.push([3.15], [3.15]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /\[SCALP_ARMED\]/);
+    assert.deepEqual(stages, ['direction', 'entry']);
+    client.book.push([3.55], [3.6]);
+    assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+    assert.deepEqual(stages, ['direction', 'entry']);
+    assert.equal(client.submissions.length, 1);
+    assert.equal(client.submissions[0].side, 'SELL');
+  } finally {
+    trader.close();
+  }
+});
+
+test('AI WAIT and errors block entry checks, cache the M15 window, and refresh on new data', async t => {
+  let reviews = 0;
+  const { create, client } = makeExchange(t, { intrabar: true, entryMode: 'scalp',
+    async directionFilter() {
+      reviews++;
+      if (reviews === 1) throw new OpenAIAnalysisError('OpenAI trả HTTP 429 khi phân tích.');
+      return { direction: 'WAIT', reason: 'Thị trường đi ngang.' };
+    },
+    entryFilter() { assert.fail('Should not review an entry while direction is WAIT'); },
+  });
+  scalpMarket(client, 1);
+  client.signedGet = async () => assert.fail('Should not query the account while waiting for direction');
+  client.book.push([3.6], [3.6], [3.6], [3.6], [3.6], [3.6]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /AI_DIRECTION_ERROR.*HTTP 429/);
+    assert.match(await trader.cycle(), /AI_DIRECTION_ERROR/);
+    assert.equal(reviews, 1);
+    client.time += 61_000;
+    assert.match(await trader.cycle(), /AI_DIRECTION_WAIT.*Thị trường đi ngang/);
+    assert.match(await trader.cycle(), /AI_DIRECTION_WAIT/);
+    assert.equal(reviews, 2);
+    client.time = CLOSE_TIME + M15_MS + 15_000;
+    assert.match(await trader.cycle(), /AI_DIRECTION_HISTORY/);
+    assert.equal(reviews, 2);
+    client.snapshot = async () => {
+      const data = scalpSnapshot(1);
+      for (const key of ['m15', 'm5']) data[key] = data[key].map(bar => ({ ...bar, openTime: bar.openTime + M15_MS }));
+      return data;
+    };
+    assert.match(await trader.cycle(), /AI_DIRECTION_WAIT/);
+    assert.equal(reviews, 3);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('AI direction that arrives in the next M15 window cannot enter a position', async t => {
+  const { create, client } = makeExchange(t, { intrabar: true, entryMode: 'scalp',
+    async directionFilter() {
+      client.time = CLOSE_TIME + M15_MS;
+      return { direction: 'LONG', reason: 'Nhịp hồi giữ vùng.' };
+    },
+    entryFilter() { assert.fail('An expired direction must not reach entry review'); },
+  });
+  scalpMarket(client, 1);
+  client.time = CLOSE_TIME + M15_MS - 2_000;
+  client.book.push([3.6]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /AI_DIRECTION_EXPIRED/);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
 function advanceScalpSnapshot(market, direction) {
   const mirror = price => 1000 + direction * (price - 1000);
   return { ...market, m5: [...market.m5, {
