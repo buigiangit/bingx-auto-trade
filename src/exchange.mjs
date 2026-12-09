@@ -3,6 +3,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 
 import { OpenAIAnalysisError } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
+import { MomentumShadow } from './momentum-shadow.mjs';
 import { inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
 import { StateFile } from './state.mjs';
 import { ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
@@ -295,14 +296,17 @@ export class ExchangeTrader {
   #nextQuoteAt = 0;
   #priceFeed;
   #onFill;
+  #momentum;
+  #momentumLog;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill }) {
+    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
         || (onFill !== undefined && typeof onFill !== 'function')
+        || (momentumLog !== undefined && (typeof momentumLog !== 'function' || entryMode !== 'scalp'))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -318,6 +322,14 @@ export class ExchangeTrader {
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
     this.#onFill = onFill;
+    if (momentumLog) {
+      this.#momentumLog = momentumLog;
+      this.#momentum = new MomentumShadow({ log: momentumLog, netRatio: ({ entry, stop, target, long }) => {
+        const { risk, reward } = estimatedPayoffAt(positiveUnits(entry, 'nearest'),
+          positiveUnits(stop, 'nearest'), positiveUnits(target, 'nearest'), long);
+        return risk > 0n ? Number(reward) / Number(risk) : null;
+      } });
+    }
     this.#store = new StateFile(statePath);
 
     const metadata = { version: 1, mode: client.mode, symbol, accountHash: hash(accountIdentity) };
@@ -349,14 +361,44 @@ export class ExchangeTrader {
     return !this.#state.intent || this.#state.intent.state === 'complete';
   }
 
-  async cycle() {
+  cycle() {
+    return this.#runCycle(() => this.#cycle());
+  }
+
+  testVstFill(side) {
+    if (this.#mode !== 'VST' || !['LONG', 'SHORT'].includes(side)) {
+      throw new Error('Lệnh thử chỉ hỗ trợ BingX VST với hướng LONG hoặc SHORT.');
+    }
+    return this.#runCycle(async () => {
+      const message = await this.#testVstFill(side);
+      return { message, confirmed: this.#state.intent?.state === 'protected' };
+    });
+  }
+
+  async #runCycle(run) {
     if (this.#busy || this.#failed || this.#closed) throw new Error('Trạng thái lệnh hiện không khả dụng.');
     this.#busy = true;
     try {
-      return await this.#cycle();
+      return await run();
     } finally {
       this.#busy = false;
     }
+  }
+
+  async #testVstFill(side) {
+    const previous = this.#state.intent;
+    if (previous && previous.state !== 'complete') return this.#reconcile(previous);
+    if (!this.#maySubmit()) return 'Đã dừng trước khi thử lệnh VST.';
+    await this.#client.syncClock();
+    await this.#checkFlatAccount();
+    const contract = await this.#contract();
+    const quote = await this.#quote();
+    const candleTime = quote.timestamp - quote.timestamp % M5_MS;
+    if (previous && candleTime <= previous.candleTime) return 'Nến M5 này đã được xử lý trong VST.';
+    const stopDistance = quote.price * 0.012;
+    const signal = { side, candleTime, observedAt: quote.timestamp, stopDistance, takeDistance: 1.5 * stopDistance };
+    const intent = plan(this.#symbol, quote.price, signal, quote.units, this.#notional, 1.5, contract);
+    return this.#submit(intent, signal, quote.timestamp);
   }
 
   #save(intent) {
@@ -533,7 +575,12 @@ export class ExchangeTrader {
       const code = throttled ? 'MARKET_RATE_LIMIT' : 'MARKET_DATA';
       throw new Error(`[${code}] ${this.#symbol} chưa xét điểm vào. ${reason}`, { cause: error });
     }
-    if (scalp) return this.#scalpCycle(snapshot, quote);
+    if (scalp) {
+      try { this.#momentum?.observe(snapshot, quote); } catch {
+        this.#momentumLog('[MOMENTUM_ERROR] Không tính được tín hiệu quan sát từ dữ liệu hiện tại.');
+      }
+      return this.#scalpCycle(snapshot, quote);
+    }
     const { h4, h1, m15 } = snapshot;
     const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode) : null;
     if (assessment?.reason) return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;

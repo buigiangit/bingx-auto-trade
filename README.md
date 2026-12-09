@@ -105,6 +105,18 @@ Chạy scalp trên VST để kiểm tra luồng duyệt trước và kích hoạ
 npm start -- vst --ai --symbol BTC-USDT --notional 10 --entry-mode scalp
 ```
 
+### Thử lệnh và Telegram trên BingX VST
+
+Trong `.env` trên máy, dùng cặp API key và secret dành cho tài khoản BingX VST. Thêm hai biến Telegram nếu muốn nhận tin từ lệnh thử. Lệnh này chỉ kết nối BingX VST.
+
+```sh
+npm start -- vst-test --confirm-vst-test-order --notional 10 --symbol BTC-USDT
+```
+
+Lệnh thử gửi Market LONG kèm SL cách giá tham chiếu 1,2% và TP cách 1,8%. Thêm `--side short` để thử SHORT. Bot kiểm tra tài khoản One-way, số lượng tối thiểu, vị thế và lệnh đang mở. Nó dùng chung tệp trạng thái với `vst` để đối soát lệnh đang xử lý mà không gửi lại. Khi chạy VST tại nơi khác, dừng bản đó hoặc chia sẻ cùng tệp trạng thái nếu chạy trên cùng máy. Vị thế thử vẫn có thể mở đến khi chạm SL/TP. Có thể đóng trực tiếp trong giao diện VST.
+
+Log `[VST_TEST]` với dòng xác nhận SL/TP cho biết BingX VST đã xác nhận lệnh và cặp bảo vệ. Nếu bộ gửi Telegram được bật, kiểm tra tin có nhãn `BingX VST` trong group. Dòng `[TELEGRAM_RETRY]` cho biết thông báo vẫn đang đợi gửi lại.
+
 Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp lệ. `--notional 10` đặt trần giá trị vị thế theo báo giá trước khi khớp. Giá khớp lệnh Market có thể khác báo giá. Bot dùng chế độ ký quỹ và đòn bẩy hiện tại trên BingX.
 
 Bot live nhận báo giá công khai qua WebSocket và có thể kiểm tra lại tín hiệu sau khoảng 2 giây khi có giá mới và không vướng lệnh đang đối soát. Khi WebSocket mất kết nối hoặc chưa có giá mới, bot dùng REST. Báo giá REST mới luôn được dùng để kiểm tra lần cuối trước khi đặt lệnh. VST và vòng REST dự phòng mặc định nghỉ 10 giây. Thêm `--once` để chạy một vòng và `--poll-seconds` để đổi khoảng nghỉ mặc định. [WebSocket BingX](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-ws-market/api-reference.md)
@@ -127,6 +139,7 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
 | `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
 | `BINGX_ENTRY_MODE` | Tùy chọn cho VST và live. Chọn `early` để vào sớm M5 hoặc `scalp` để dùng OpenAI duyệt trước và kích hoạt M1. Mặc định `strict` |
+| `BINGX_MOMENTUM_SHADOW` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để ghi điểm breakout khi worker quét điểm vào |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
 | `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
@@ -138,6 +151,12 @@ Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc địn
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 
 Trong `scalp`, `[SCALP_ZONE]` là chờ hồi về vùng M15, `[SCALP_COST]` là TP quá gần sau khi tính phí, `[SCALP_AI]` là kết quả AI bỏ qua hoặc gặp lỗi, và `[SCALP_ARMED]` là AI đã duyệt và bot đang chờ giá kích hoạt M1.
+
+### Quan sát breakout theo khối lượng
+
+`[MOMENTUM_SCAN]` ghi điểm trên 100 khi có nến M5 mới đã đóng. Điểm gồm 25 hoặc 35 cho RVOL từ 1,8x hoặc 2,5x so với trung vị 20 nến M5 trước, 30 cho giá phá vùng của 4 nến M15 đã đóng trước nến phá vỡ, 15 cho thân nến và vị trí giá đóng, 10 cho RSI14 M5 và 10 cho hướng H1.
+
+Khi có RVOL từ 1,8x, phá vùng và đạt 80 điểm, bot quan sát việc giá quay lại kiểm tra vùng trong 15 phút. Sau đó bot ghi `[MOMENTUM_READY]` nếu bid/ask xác nhận giá lấy lại mốc, spread và khoảng lệch giá nằm trong giới hạn, đồng thời TP/SL ròng ước tính đạt ít nhất 1:1. Nhánh này dùng dữ liệu đã có trong vòng quét scalp và chỉ ghi log. `[MOMENTUM_READY]` là cơ hội giả định, chưa có lệnh gửi đi hoặc phê duyệt từ OpenAI.
 
 ### Báo lệnh khớp qua Telegram
 
