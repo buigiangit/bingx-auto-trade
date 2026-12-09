@@ -8,6 +8,7 @@ import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
 import { BingXPriceFeed } from './price-feed.mjs';
 import { ENTRY_MODES, evaluate } from './strategy.mjs';
+import { makeTelegramNotifier } from './telegram.mjs';
 
 const STREAM_CHECK_INTERVAL_MS = 2_000;
 
@@ -137,7 +138,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader, priceFeed;
+  let trader, priceFeed, telegram;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -203,11 +204,13 @@ export async function run(args, {
       const creds = credentials(env);
       const client = new BingXClient({ mode: command, ...creds });
       if (command === 'live' && !values.once) priceFeed = new BingXPriceFeed(symbol);
+      telegram = makeTelegramNotifier({ env, statePath, log });
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, intrabar: true, maySubmit: () => !signal.aborted,
-        priceFeed, entryMode,
+        priceFeed, entryMode, onFill: telegram?.record,
       });
+      telegram?.start();
       priceFeed?.start();
       cycle = async () => logCycle(await trader.cycle());
     }
@@ -239,7 +242,7 @@ export async function run(args, {
     return 1;
   } finally {
     priceFeed?.close();
-    if (trader) await trader.close();
+    try { await trader?.close(); } finally { await telegram?.close(); }
   }
 }
 
