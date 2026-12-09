@@ -241,14 +241,17 @@ test('AI preflight approval is tied to the candidate and reused after a transien
 
 test('AI rejections, invalid verdicts, and provider errors block entries for the candle', async (t) => {
   const outcomes = [
-    [{ decision: 'skip', reason: 'Tín hiệu yếu.\u2028Kiểm tra lại.' }, /AI bỏ qua tín hiệu.*Kiểm tra lại/],
-    [{ decision: 'approve', reason: '  ' }, /quyết định không hợp lệ/],
-    [new Error('raw provider secret\ninjected line'), /Bộ lọc AI gặp lỗi/],
-    [new OpenAIAnalysisError('OpenAI trả HTTP 429 khi phân tích.'), /Bộ lọc AI gặp lỗi.*HTTP 429/],
+    [{ decision: 'skip', reason: 'Tín hiệu yếu.\u2028Kiểm tra lại.' }, /AI bỏ qua tín hiệu.*Kiểm tra lại/, 'AI_SKIP'],
+    [{ decision: 'approve', reason: '  ' }, /quyết định không hợp lệ/, 'AI_INVALID'],
+    [new Error('raw provider secret\ninjected line'), /Bộ lọc AI gặp lỗi/, 'AI_ERROR'],
+    [new OpenAIAnalysisError('OpenAI trả HTTP 429 khi phân tích.'), /Bộ lọc AI gặp lỗi.*HTTP 429/, 'AI_ERROR'],
   ];
   let calls = 0;
+  const reviewLogs = [];
   const { create, client, state } = makeExchange(t, {
-    async entryFilter() {
+    reviewLog: line => reviewLogs.push(line),
+    async entryFilter(_candidate, { onRequest }) {
+      onRequest();
       const [outcome] = outcomes[calls++];
       if (outcome instanceof Error) throw outcome;
       return outcome;
@@ -256,7 +259,7 @@ test('AI rejections, invalid verdicts, and provider errors block entries for the
   });
   const trader = create();
   try {
-    for (const [index, [, expected]] of outcomes.entries()) {
+    for (const [index, [, expected, code]] of outcomes.entries()) {
       const closeTime = CLOSE_TIME + index * M15_MS;
       client.time = closeTime + 2_000;
       client.snapshot = async () => snapshot(1, closeTime);
@@ -264,6 +267,11 @@ test('AI rejections, invalid verdicts, and provider errors block entries for the
       assert.match(result, expected);
       assert.doesNotMatch(result, /secret|\n|\u2028/);
       assert.equal(await trader.cycle(), result);
+      assert.equal(reviewLogs.length, (index + 1) * 2);
+      assert.match(reviewLogs.at(-2), /^\[AI_REQUEST\] VST BTC-USDT LONG/);
+      assert.ok(reviewLogs.at(-1).startsWith(`[${code}] VST BTC-USDT LONG`));
+      assert.match(reviewLogs.at(-1), expected);
+      assert.doesNotMatch(reviewLogs.at(-1), /secret|\n|\u2028/);
       assert.equal(calls, index + 1);
       assert.equal(state().intent, null);
     }
@@ -515,10 +523,13 @@ for (const { side, scenario } of [
   test(`scalp ${side} ${scenario} respects the entry window`, async t => {
     const direction = side === 'LONG' ? 1 : -1;
     let reviews = 0;
+    const reviewLogs = [];
     const { create, client, state } = makeExchange(t, {
       side, intrabar: true, entryMode: 'scalp',
-      async entryFilter({ signal }) {
+      reviewLog: line => reviewLogs.push(line),
+      async entryFilter({ signal }, { onRequest }) {
         reviews++;
+        onRequest();
         assert.equal(state().intent, null);
         return { decision: 'approve', reason: 'Vùng hồi hợp lệ.', stopLossPrice: signal.allowedStops[0] };
       },
@@ -537,11 +548,15 @@ for (const { side, scenario } of [
         client.book.push([5]);
         assert.match(await trader.cycle(), /\[SCALP_LATE\].*giới hạn/);
         assert.equal(reviews, 0);
+        assert.equal(reviewLogs.length, 0);
         assert.equal(client.submissions.length, 0);
       }
       client.book.push([3.55], [scenario === 'price-ran-during-review' ? 5 : 3.6]);
       const message = await trader.cycle();
       assert.equal(reviews, 1);
+      assert.equal(reviewLogs.length, 2);
+      assert.match(reviewLogs[0], /^\[AI_REQUEST\].*scalp/);
+      assert.match(reviewLogs[1], /^\[AI_APPROVE\].*Vùng hồi hợp lệ\..*SL .*ms$/);
       if (scenario === 'price-ran-during-review') {
         assert.match(message, /\[SCALP_RECHECK\].*giới hạn/);
         assert.equal(client.submissions.length, 0);
@@ -549,6 +564,7 @@ for (const { side, scenario } of [
         client.book.push([3.6], [3.65]);
         assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
         assert.equal(reviews, 1);
+        assert.equal(reviewLogs.length, 2);
       } else {
         assert.match(message, /đã xác nhận SL\/TP/);
       }

@@ -154,6 +154,14 @@ Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang ch�
 
 Trong `scalp`, `[SCALP_ZONE]` là chờ hồi về vùng M15, `[SCALP_COST]` là TP quá gần sau khi tính phí, `[SCALP_AI]` là kết quả AI bỏ qua hoặc gặp lỗi, và `[SCALP_ARMED]` là AI đã duyệt và bot đang chờ giá kích hoạt M1.
 
+Trong **Logs**, tìm `AI_` để xem các lượt đánh giá của OpenAI trong `vst` và `live`.
+
+- `[AI_REQUEST]` xuất hiện khi dữ liệu đã được kiểm tra và bot bắt đầu gửi yêu cầu OpenAI.
+- `[AI_APPROVE]` ghi lý do AI duyệt và mức SL đã qua kiểm tra nếu có. Bot tiếp tục kiểm tra giá, tài khoản và điều kiện đặt lệnh.
+- `[AI_SKIP]` ghi lý do AI từ chối tín hiệu. `[AI_INVALID]` ghi lý do bot loại quyết định hoặc điểm SL. `[AI_ERROR]` ghi lỗi gọi API hoặc xử lý phản hồi.
+
+`[SCALP_ZONE]` và `[SCALP_COST]` là điều kiện được kiểm tra trước bước gọi AI. `[SCALP_RECHECK]` cho biết báo giá mới chưa xác nhận điểm vào đã duyệt.
+
 ### Quan sát breakout theo khối lượng
 
 `[MOMENTUM_SCAN]` ghi điểm trên 100 khi có nến M5 mới đã đóng. Điểm gồm 25 hoặc 35 cho RVOL từ 1,8x hoặc 2,5x so với trung vị 20 nến M5 trước, 30 cho giá phá vùng của 4 nến M15 đã đóng trước nến phá vỡ, 15 cho thân nến và vị trí giá đóng, 10 cho RSI14 M5 và 10 cho hướng H1.

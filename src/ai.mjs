@@ -257,7 +257,7 @@ export class OpenAIAnalyzer {
     this.#fetch = fetchImpl;
   }
 
-  async analyze({ symbol, snapshot, signal, signalAbort } = {}) {
+  async analyze({ symbol, snapshot, signal, signalAbort, onRequest } = {}) {
     const input = marketInput(symbol, snapshot, signal);
     const scalp = input.candidate?.timeframe === 'M1';
     const m5 = input.candidate?.timeframe === 'M5';
@@ -275,6 +275,7 @@ export class OpenAIAnalyzer {
     const requestSignal = signalAbort ? AbortSignal.any([timeout, signalAbort]) : timeout;
     try {
       requestSignal.throwIfAborted();
+      onRequest?.();
       const response = await this.#fetch(RESPONSES_URL, {
         method: 'POST',
         headers: {

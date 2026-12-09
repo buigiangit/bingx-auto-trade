@@ -34,9 +34,11 @@ function outcome(decision, reason) {
 }
 
 test('sends a bounded closed-candle candidate in a strict, tool-free Responses request', async () => {
+  let requestLogs = 0;
   const analyzer = new OpenAIAnalyzer({
     apiKey: SECRET,
     fetchImpl: async (url, request) => {
+      assert.equal(requestLogs, 1);
       assert.equal(url, 'https://api.openai.com/v1/responses');
       assert.equal(request.method, 'POST');
       assert.equal(request.headers.Authorization, 'Bearer ' + SECRET);
@@ -63,7 +65,7 @@ test('sends a bounded closed-candle candidate in a strict, tool-free Responses r
       return outcome('approve', 'H4 và H1 đồng thuận.\n M15 đã hồi.');
     },
   });
-  assert.deepEqual(await analyzer.analyze(market()),
+  assert.deepEqual(await analyzer.analyze({ ...market(), onRequest: () => requestLogs++ }),
     { decision: 'approve', reason: 'H4 và H1 đồng thuận. M15 đã hồi.' });
 });
 
@@ -189,15 +191,18 @@ test('sanitizes HTTP errors and transport failures', async () => {
 
 test('rejects a canceled review and stale candidate before any HTTP request', async () => {
   let requests = 0;
+  let requestLogs = 0;
+  const onRequest = () => requestLogs++;
   const analyzer = new OpenAIAnalyzer({
     apiKey: SECRET,
     fetchImpl: async () => { requests += 1; return outcome('skip', 'Dữ liệu thiếu.'); },
   });
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(analyzer.analyze({ ...market(), signalAbort: controller.signal }), /Đã hủy/);
+  await assert.rejects(analyzer.analyze({ ...market(), signalAbort: controller.signal, onRequest }), /Đã hủy/);
   const stale = market();
   stale.signal.candleTime -= M15_MS;
-  await assert.rejects(analyzer.analyze(stale), /Tín hiệu.*không hợp lệ/);
+  await assert.rejects(analyzer.analyze({ ...stale, onRequest }), /Tín hiệu.*không hợp lệ/);
   assert.equal(requests, 0);
+  assert.equal(requestLogs, 0);
 });

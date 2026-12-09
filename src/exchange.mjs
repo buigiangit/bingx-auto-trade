@@ -293,6 +293,7 @@ export class ExchangeTrader {
   #rewardRisk;
   #maySubmit;
   #entryFilter;
+  #reviewLog;
   #reviewed;
   #intrabar;
   #entryMode;
@@ -303,11 +304,12 @@ export class ExchangeTrader {
   #momentumLog;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog }) {
+    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
+        || (reviewLog !== undefined && typeof reviewLog !== 'function')
         || (onFill !== undefined && typeof onFill !== 'function')
         || (momentumLog !== undefined && (typeof momentumLog !== 'function' || entryMode !== 'scalp'))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
@@ -321,6 +323,7 @@ export class ExchangeTrader {
     this.#rewardRisk = rewardRisk;
     this.#maySubmit = maySubmit;
     this.#entryFilter = entryFilter;
+    this.#reviewLog = reviewLog;
     this.#intrabar = intrabar;
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
@@ -702,11 +705,19 @@ export class ExchangeTrader {
 
   async #reviewEntry(snapshot, signal, fingerprint) {
     const candidate = { symbol: this.#symbol, snapshot, signal };
+    const label = `${this.#mode} ${this.#symbol} ${signal.side} · ${this.#entryMode} · nến ${new Date(signal.candleTime).toISOString()}`;
+    const logReview = (code, detail) => {
+      try { this.#reviewLog?.(`[${code}] ${label} · ${detail}`); } catch { /* Logging cannot change a review. */ }
+    };
+    const started = performance.now();
+    let code = 'AI_INVALID';
     let approved = false;
     let approvedSignal = signal;
     let message = 'Bộ lọc AI trả quyết định không hợp lệ. Bỏ qua tín hiệu.';
     try {
-      const result = await this.#entryFilter(structuredClone(candidate));
+      const result = await this.#entryFilter(structuredClone(candidate), {
+        onRequest: () => logReview('AI_REQUEST', 'Bắt đầu gửi tín hiệu tới OpenAI.'),
+      });
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason);
         if (reason && result.decision === 'approve') {
@@ -717,18 +728,23 @@ export class ExchangeTrader {
             message = `AI trả điểm SL ${problem}. Bỏ qua tín hiệu.`;
           } else {
             approved = true;
+            code = 'AI_APPROVE';
             message = `AI chấp thuận tín hiệu. ${reason}`;
             if (signal.observedAt !== undefined) approvedSignal = { ...signal, aiStopPrice: result.stopLossPrice };
           }
         } else if (reason && result.decision === 'skip') {
+          code = 'AI_SKIP';
           message = `AI bỏ qua tín hiệu. ${reason}`;
         }
       }
     } catch (error) {
+      code = 'AI_ERROR';
       const detail = error instanceof OpenAIAnalysisError ? `${displayReason(error.message)} ` : '';
       message = `Bộ lọc AI gặp lỗi. ${detail}Bỏ qua tín hiệu nến này.`;
     }
     this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
+    const stop = approvedSignal.aiStopPrice === undefined ? '' : ` · SL ${approvedSignal.aiStopPrice}`;
+    logReview(code, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
     return this.#reviewed;
   }
 
