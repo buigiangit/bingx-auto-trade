@@ -24,7 +24,9 @@ Chế độ `early` cho phép xét lệnh khi H4 hoặc H1 có hướng rõ và 
 
 `early` cần AI duyệt tín hiệu và đề xuất SL. Bot kiểm tra lại cùng điểm vào bằng báo giá mới trước khi đặt lệnh.
 
-Chế độ `scalp` dùng EMA20 và EMA50 H1 để chọn LONG hoặc SHORT. H4 là bối cảnh gửi OpenAI. Bot tìm nhịp hồi M5 tại đỉnh hoặc đáy M15 đã xác nhận và dùng hai nến M1 đã đóng cuối nến M5 trước để xác định mức kích hoạt. OpenAI nhận RSI14 M5, ATR14 M5/M15, EMA, khối lượng tương đối và bid/ask khi giá còn cách mức kích hoạt tối đa 1 ATR M5 hoặc vừa vượt mức đó trong phạm vi cho phép.
+Chế độ `scalp` dùng EMA20 và EMA50 H1 để chọn LONG hoặc SHORT. H4 là bối cảnh gửi OpenAI. Bot tìm nhịp hồi tại đỉnh hoặc đáy M15 đã xác nhận trong hai nến M5 đã đóng gần nhất. Nếu dùng nến M5 trước nữa, nến mới nhất phải giữ được cấu trúc nhịp hồi. Mỗi nhịp hồi đã xử lý chỉ được dùng một lần.
+
+Hai nến M1 đã đóng cuối nến M5 trước xác định mức kích hoạt. Nếu giá đóng M1 mới nhất tăng so với nến trước cho LONG, hoặc giảm cho SHORT, bot có thể dùng chính mức đóng đó để xét vào sớm. Các trường hợp còn lại dùng đỉnh hoặc đáy của cả hai nến M1. OpenAI nhận RSI14 M5, ATR14 M5/M15, EMA, khối lượng tương đối và bid/ask khi giá còn cách mức kích hoạt tối đa 1 ATR M5 hoặc vừa vượt mức đó trong phạm vi cho phép.
 
 AI chọn SL từ các mức sau đỉnh hoặc đáy của nhịp hồi đã qua kiểm tra phí. TP nằm trước vùng cản M15 kế tiếp. Tỷ lệ TP/SL ước tính sau phí và trượt giá phải đạt ít nhất 1:1. `--reward-risk` áp dụng cho `strict` và `early`. Phê duyệt scalp có hiệu lực tối đa 120 giây và hết hạn khi sang nến M5 mới. Bot dùng bid để xác nhận LONG và ask để xác nhận SHORT. Giá vào được phép vượt mức kích hoạt tối đa 0,25 ATR M5. Nếu vượt quá, bot chờ giá hồi về phạm vi cho phép. Trước khi đặt lệnh, bot kiểm tra lại giá có thể khớp, spread, độ lệch so với điểm kích hoạt và tỷ lệ TP/SL sau phí.
 

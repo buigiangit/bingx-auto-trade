@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { OpenAIAnalysisError } from '../src/ai.mjs';
+import { inspectScalp } from '../src/scalp.mjs';
 import { BingXError } from '../src/bingx.mjs';
 import { ExchangeTrader } from '../src/exchange.mjs';
 import { StateFile } from '../src/state.mjs';
@@ -329,7 +330,7 @@ function scalpSnapshot(direction, barrier = 1016) {
     h4: snapshot(-direction).h4, h1: snapshot(direction).h1,
     m15: candles(M15_MS, m15Prices.map(mirror)),
     m5: m5.map((bar, index) => ({ ...bar, volume: index === 59 ? 150 : 100 })),
-    m1: candles(M1_MS, [1002, 1003, 1002, 1001.9, 1002.5].map(mirror)),
+    m1: candles(M1_MS, [1002, 1003, 1002, 1002.5, 1001.9].map(mirror)),
   };
 }
 
@@ -351,6 +352,105 @@ function scalpMarket(client, direction, scenario) {
     return { book_ticker: { symbol: SYMBOL, bid_price: String(bid), ask_price: String(ask), time: this.time - age } };
   };
 }
+
+function advanceScalpSnapshot(market, direction) {
+  const mirror = price => 1000 + direction * (price - 1000);
+  return { ...market, m5: [...market.m5, {
+    openTime: CLOSE_TIME, open: mirror(1002.5), close: mirror(1004),
+    low: Math.min(mirror(1002), mirror(1006)), high: Math.max(mirror(1002), mirror(1006)), volume: 110,
+  }], m1: market.m1.map(bar => ({ ...bar, openTime: bar.openTime + M5_MS })) };
+}
+
+for (const [direction, side] of [[1, 'LONG'], [-1, 'SHORT']]) {
+  test(`scalp ${side} can use a directional M1 close as the earlier trigger`, async t => {
+    let reviews = 0;
+    const { create, client } = makeExchange(t, { side, intrabar: true, entryMode: 'scalp',
+      async entryFilter({ signal }) {
+        assert.equal(signal.scalp.triggerPrice, 1000 + direction * 2.5);
+        reviews++;
+        return { decision: 'approve', reason: 'Giá M1 bật đúng hướng.', stopLossPrice: signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, direction);
+    const data = scalpSnapshot(direction);
+    const [previous, latest] = data.m1.slice(-2);
+    data.m1.splice(-2, 2, { ...latest, openTime: previous.openTime }, { ...previous, openTime: latest.openTime });
+    client.snapshot = async () => data;
+    client.book.push([2.6], [2.65]);
+    const trader = create();
+    try {
+      assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+      assert.equal(reviews, 1);
+      assert.equal(client.submissions.length, 1);
+    } finally {
+      trader.close();
+    }
+  });
+
+  test(`scalp ${side} reuses a pullback one candle later while its structure holds`, async t => {
+    let reviews = 0;
+    const { create, client, state } = makeExchange(t, {
+      side, intrabar: true, entryMode: 'scalp',
+      async entryFilter({ signal }) {
+        assert.equal(signal.scalp.pullbackOpenTime, CLOSE_TIME - M5_MS);
+        assert.equal(signal.candleTime, CLOSE_TIME + M5_MS);
+        reviews++;
+        return { decision: 'approve', reason: 'Nhịp hồi giữ vùng.', stopLossPrice: signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, direction);
+    client.time += M5_MS;
+    const data = advanceScalpSnapshot(scalpSnapshot(direction), direction);
+    const timestamp = client.time - 1_000;
+    const quote = { timestamp, bid: direction === 1 ? 1003.55 : 996.35, ask: direction === 1 ? 1003.65 : 996.45 };
+    const latest = data.m5.at(-1);
+    const damaged = [...data.m5.slice(0, -1), { ...latest, [direction === 1 ? 'low' : 'high']: 1000 - direction * 10 }];
+    assert.equal(inspectScalp({ ...data, m5: damaged }, quote).code, 'SCALP_ZONE');
+    client.snapshot = async () => data;
+    client.book.push([3.55], [3.6]);
+    const trader = create();
+    try {
+      assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+      assert.equal(reviews, 1);
+      assert.equal(client.submissions.length, 1);
+      assert.equal(state().intent.pullbackOpenTime, CLOSE_TIME - M5_MS);
+    } finally {
+      trader.close();
+    }
+  });
+}
+
+test('does not reuse a completed scalp entry from the same pullback in the next M5 candle', async t => {
+  let reviews = 0;
+  const { create, client } = makeExchange(t, { intrabar: true, entryMode: 'scalp',
+    async entryFilter({ signal }) {
+      reviews++;
+      return { decision: 'approve', reason: 'Nhịp hồi giữ vùng.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, 1);
+  client.book.push([3.55], [3.6]);
+  const first = create();
+  try {
+    assert.match(await first.cycle(), /đã xác nhận SL\/TP/);
+    client.orders = [];
+    client.positions = [];
+    assert.match(await first.cycle(), /đã đóng/);
+  } finally {
+    first.close();
+  }
+  client.time += M5_MS;
+  client.snapshot = async () => advanceScalpSnapshot(scalpSnapshot(1), 1);
+  client.book.push([3.6]);
+  const restarted = create();
+  try {
+    assert.match(await restarted.cycle(), /SCALP_DUPLICATE.*nhịp hồi này/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    restarted.close();
+  }
+});
 
 for (const { side, scenario } of [
   { side: 'LONG', scenario: 'fill' }, { side: 'SHORT', scenario: 'fill' },
