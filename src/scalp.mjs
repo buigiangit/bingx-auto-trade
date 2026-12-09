@@ -53,7 +53,8 @@ export function relativeVolume(candles) {
 }
 
 /** Find a pullback from closed candles. Only the bid/ask can activate it. */
-export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
+export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }, sideOverride) {
+  if (sideOverride !== undefined && !['LONG', 'SHORT'].includes(sideOverride)) throw new RangeError('Hướng scalp không hợp lệ.');
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(bid)
       || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
     return waiting('SCALP_QUOTE', 'Báo giá bid/ask không hợp lệ.');
@@ -68,7 +69,8 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
   if (missing >= 0) return waiting('SCALP_HISTORY', `Đang chờ nến ${frames[missing][0]} đã đóng và liên tục.`);
 
   const [h4Bars, h1Bars, m15Bars, m5Bars, m1Bars] = histories;
-  const side = trend(h1Bars, 20, 50);
+  const h1Side = trend(h1Bars, 20, 50);
+  const side = sideOverride ?? h1Side;
   if (!side) return waiting('SCALP_H1', 'H1 chưa có hướng rõ theo EMA20 và EMA50.');
   const h4Side = trend(h4Bars, 50, 200) ?? 'NEUTRAL';
   const long = side === 'LONG';
@@ -137,7 +139,8 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }) {
     triggered: direction * (triggerQuote - triggerPrice) >= 0,
     signal: {
       side, candleTime, observedAt: timestamp, referencePrice: entry,
-      scalp: { h4: h4Side, h1: side, level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices },
+      scalp: { h4: h4Side, h1: h1Side ?? 'NEUTRAL', level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices,
+        ...(sideOverride ? { directionSource: 'AI' } : {}) },
       indicators: { ...rsi(m5Bars), atr14M5: display(m5Atr), atr14M15: display(m15Atr),
         ema20M5: display(ema(m5Bars, 20)), ema20H1: display(ema(h1Bars, 20)), ema50H1: display(ema(h1Bars, 50)),
         relativeVolumeM5: display(volume.ratio) },

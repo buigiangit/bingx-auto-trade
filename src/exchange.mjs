@@ -18,6 +18,7 @@ const SIGNAL_AGE_MS = 90_000;
 const M5_SIGNAL_AGE_MS = 45_000;
 const QUOTE_AGE_MS = 5_000;
 const QUOTE_SPACING_MS = 1_200;
+const DIRECTION_RETRY_MS = 60_000;
 const SCALE = 18;
 const UNIT = 10n ** BigInt(SCALE);
 const BPS = 10_000n;
@@ -293,6 +294,8 @@ export class ExchangeTrader {
   #rewardRisk;
   #maySubmit;
   #entryFilter;
+  #directionFilter;
+  #directionReview;
   #reviewLog;
   #reviewed;
   #intrabar;
@@ -304,11 +307,12 @@ export class ExchangeTrader {
   #momentumLog;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog }) {
+    entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog }) {
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
+        || (directionFilter !== undefined && (typeof directionFilter !== 'function' || entryMode !== 'scalp'))
         || (reviewLog !== undefined && typeof reviewLog !== 'function')
         || (onFill !== undefined && typeof onFill !== 'function')
         || (momentumLog !== undefined && (typeof momentumLog !== 'function' || entryMode !== 'scalp'))
@@ -323,6 +327,7 @@ export class ExchangeTrader {
     this.#rewardRisk = rewardRisk;
     this.#maySubmit = maySubmit;
     this.#entryFilter = entryFilter;
+    this.#directionFilter = directionFilter;
     this.#reviewLog = reviewLog;
     this.#intrabar = intrabar;
     this.#entryMode = entryMode;
@@ -585,7 +590,18 @@ export class ExchangeTrader {
       try { this.#momentum?.observe(snapshot, quote); } catch {
         this.#momentumLog('[MOMENTUM_ERROR] Không tính được tín hiệu quan sát từ dữ liệu hiện tại.');
       }
-      return this.#scalpCycle(snapshot, quote);
+      let sideOverride;
+      if (this.#directionFilter) {
+        const bias = await this.#selectDirection(snapshot, quote);
+        if (bias.message) return bias.message;
+        if (bias.fresh) quote = await this.#quote(true);
+        if (quote.timestamp < bias.candleTime || this.#client.now() >= bias.candleTime + M15_MS
+            || quote.timestamp >= bias.candleTime + M15_MS) {
+          return '[AI_DIRECTION_EXPIRED] Đã sang nến M15 mới trước khi xét điểm vào.';
+        }
+        sideOverride = bias.direction;
+      }
+      return this.#scalpCycle(snapshot, quote, sideOverride);
     }
     const { h4, h1, m15 } = snapshot;
     const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode) : null;
@@ -631,8 +647,44 @@ export class ExchangeTrader {
     }
   }
 
-  async #scalpCycle(snapshot, quote) {
-    const assessment = inspectScalp(snapshot, quote);
+  async #selectDirection(snapshot, quote) {
+    const now = this.#client.now();
+    const candleTime = quote.timestamp - quote.timestamp % M15_MS;
+    if (now < candleTime || now >= candleTime + M15_MS) return { message: '[AI_DIRECTION_EXPIRED] Chờ báo giá của nến M15 hiện tại.' };
+    const cached = this.#directionReview;
+    if (cached?.candleTime === candleTime && (cached.direction || now < cached.retryAt)) return cached;
+    if (!this.#maySubmit()) return { message: '[AI_DIRECTION_WAIT] Bot đã dừng trước khi chọn hướng.' };
+    if (snapshot.m15?.at(-1)?.openTime !== candleTime - M15_MS || (snapshot.m5?.at(-1)?.openTime ?? 0) < candleTime - M5_MS) {
+      return { message: '[AI_DIRECTION_HISTORY] Đang chờ nến M15 và M5 đã đóng để AI chọn hướng.' };
+    }
+    const label = `${this.#mode} ${this.#symbol} · nến ${new Date(candleTime).toISOString()}`;
+    try {
+      const result = await this.#directionFilter({ symbol: this.#symbol, snapshot, candleTime }, {
+        onRequest: () => this.#writeReview('AI_DIRECTION_REQUEST', label, 'Bắt đầu gửi dữ liệu để OpenAI chọn hướng.'),
+      });
+      const reason = displayReason(result?.reason);
+      if (!['LONG', 'SHORT', 'WAIT'].includes(result?.direction) || !reason) {
+        throw new OpenAIAnalysisError('OpenAI trả hướng hoặc lý do không hợp lệ.');
+      }
+      if (this.#client.now() >= candleTime + M15_MS) {
+        return { message: '[AI_DIRECTION_EXPIRED] Phản hồi về sau khi đã sang nến M15 mới.' };
+      }
+      const { direction } = result;
+      const code = `AI_DIRECTION_${direction}`;
+      this.#directionReview = { candleTime, direction,
+        ...(direction === 'WAIT' ? { message: `[${code}] ${label} · ${reason}` } : {}) };
+      if (direction !== 'WAIT') this.#writeReview(code, label, reason);
+      return { ...this.#directionReview, fresh: true };
+    } catch (error) {
+      const detail = error instanceof OpenAIAnalysisError ? displayReason(error.message) : 'Không nhận được kết quả chọn hướng.';
+      this.#directionReview = { candleTime, retryAt: this.#client.now() + DIRECTION_RETRY_MS,
+        message: `[AI_DIRECTION_ERROR] ${label} · ${detail} Bot chờ thử lại.` };
+      return this.#directionReview;
+    }
+  }
+
+  async #scalpCycle(snapshot, quote, sideOverride) {
+    const assessment = inspectScalp(snapshot, quote, sideOverride);
     if (assessment.reason) {
       const review = this.#reviewed;
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
@@ -691,7 +743,7 @@ export class ExchangeTrader {
     contract ??= await this.#contract();
     await this.#client.syncClock();
     const fresh = await this.#quote(true);
-    const confirmed = inspectScalp(snapshot, fresh);
+    const confirmed = inspectScalp(snapshot, fresh, sideOverride);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
       if (confirmed.code === 'SCALP_INVALIDATED') {
         this.#reviewed = { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` };
@@ -703,12 +755,13 @@ export class ExchangeTrader {
     return this.#submit(intent, review.signal, fresh.timestamp);
   }
 
+  #writeReview(code, label, detail) {
+    try { this.#reviewLog?.(`[${code}] ${label} · ${detail}`); } catch { /* Logging cannot change a review. */ }
+  }
+
   async #reviewEntry(snapshot, signal, fingerprint) {
     const candidate = { symbol: this.#symbol, snapshot, signal };
     const label = `${this.#mode} ${this.#symbol} ${signal.side} · ${this.#entryMode} · nến ${new Date(signal.candleTime).toISOString()}`;
-    const logReview = (code, detail) => {
-      try { this.#reviewLog?.(`[${code}] ${label} · ${detail}`); } catch { /* Logging cannot change a review. */ }
-    };
     const started = performance.now();
     let code = 'AI_INVALID';
     let approved = false;
@@ -716,7 +769,7 @@ export class ExchangeTrader {
     let message = 'Bộ lọc AI trả quyết định không hợp lệ. Bỏ qua tín hiệu.';
     try {
       const result = await this.#entryFilter(structuredClone(candidate), {
-        onRequest: () => logReview('AI_REQUEST', 'Bắt đầu gửi tín hiệu tới OpenAI.'),
+        onRequest: () => this.#writeReview('AI_REQUEST', label, 'Bắt đầu gửi tín hiệu tới OpenAI.'),
       });
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason);
@@ -744,7 +797,7 @@ export class ExchangeTrader {
     }
     this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
     const stop = approvedSignal.aiStopPrice === undefined ? '' : ` · SL ${approvedSignal.aiStopPrice}`;
-    logReview(code, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
+    this.#writeReview(code, label, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
     return this.#reviewed;
   }
 
