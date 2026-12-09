@@ -122,7 +122,7 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
     side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
     scalp: { h4: 'SHORT', h1: 'LONG', level: 100, triggerPrice: 104, barrier: 112, targetPrice: 111,
       stopPrices: [98.5, 99], private: OMIT },
-    allowedStops: [99], book: { bid: 103, ask: 103.1, private: OMIT },
+    allowedStops: [99], book: { bid: 104, ask: 104.1, private: OMIT },
     indicators: { rsi14: 51, previousRsi14: 45, atr14M5: 2, atr14M15: 5, ema20M5: 102,
       ema20H1: 101, ema50H1: 100, relativeVolumeM5: 1.2, private: OMIT },
   });
@@ -138,7 +138,8 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
     assert.equal(input.candidate.h4, 'SHORT');
     assert.deepEqual(input.candidate.stopChoices, [99]);
     assert.equal(input.candidate.indicators.rsi14, 51);
-    assert.deepEqual(input.candidate.book, { bid: 103, ask: 103.1 });
+    assert.deepEqual(input.candidate.book, { bid: 104, ask: 104.1 });
+    assert.equal(input.candidate.triggered, true);
     assert.equal(input.candles.m1.at(-1)[0], DECISION_TIME - M1_MS);
     return Response.json(message([{ type: 'output_text', text: JSON.stringify({
       decision: 'approve', reason: 'H1 giữ được vùng hồi.', stopLossPrice: chosenStop,

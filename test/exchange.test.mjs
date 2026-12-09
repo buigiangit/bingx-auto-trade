@@ -390,6 +390,60 @@ for (const { side, scenario } of [
   });
 }
 
+for (const { side, scenario } of [
+  { side: 'LONG', scenario: 'first-quote-crossed' }, { side: 'SHORT', scenario: 'first-quote-crossed' },
+  { side: 'LONG', scenario: 'price-ran-during-review' }, { side: 'LONG', scenario: 'returns-after-late-quote' },
+  { side: 'LONG', scenario: 'reviews-earlier' },
+]) {
+  test(`scalp ${side} ${scenario} respects the entry window`, async t => {
+    const direction = side === 'LONG' ? 1 : -1;
+    let reviews = 0;
+    const { create, client, state } = makeExchange(t, {
+      side, intrabar: true, entryMode: 'scalp',
+      async entryFilter({ signal }) {
+        reviews++;
+        assert.equal(state().intent, null);
+        return { decision: 'approve', reason: 'Vùng hồi hợp lệ.', stopLossPrice: signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, direction);
+    const trader = create();
+    try {
+      if (scenario === 'reviews-earlier') {
+        client.book.push([2]);
+        assert.match(await trader.cycle(), /\[SCALP_ARMED\]/);
+        assert.equal(reviews, 1);
+        assert.equal(client.submissions.length, 0);
+        return;
+      }
+      if (scenario === 'returns-after-late-quote') {
+        client.book.push([5]);
+        assert.match(await trader.cycle(), /\[SCALP_LATE\].*giới hạn/);
+        assert.equal(reviews, 0);
+        assert.equal(client.submissions.length, 0);
+      }
+      client.book.push([3.55], [scenario === 'price-ran-during-review' ? 5 : 3.6]);
+      const message = await trader.cycle();
+      assert.equal(reviews, 1);
+      if (scenario === 'price-ran-during-review') {
+        assert.match(message, /\[SCALP_RECHECK\].*giới hạn/);
+        assert.equal(client.submissions.length, 0);
+        assert.equal(state().intent, null);
+        client.book.push([3.6], [3.65]);
+        assert.match(await trader.cycle(), /đã xác nhận SL\/TP/);
+        assert.equal(reviews, 1);
+      } else {
+        assert.match(message, /đã xác nhận SL\/TP/);
+      }
+      assert.equal(client.submissions.length, 1);
+      assert.equal(client.submissions[0].side, side === 'LONG' ? 'BUY' : 'SELL');
+      assert.equal(state().intent.state, 'protected');
+    } finally {
+      trader.close();
+    }
+  });
+}
+
 test('VST early mode sends an AI-approved breakout only if the fresh quote confirms the same setup', async t => {
   for (const [finalPrice, expectedOrders, expectedLog] of [
     [105.3, 1, /đã xác nhận SL\/TP.*SL theo AI: 103.1/],

@@ -562,7 +562,7 @@ export class ExchangeTrader {
     if (assessment.reason) {
       const review = this.#reviewed;
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
-          && ['SCALP_INVALIDATED', 'SCALP_LATE'].includes(assessment.code)) {
+          && assessment.code === 'SCALP_INVALIDATED') {
         this.#reviewed = { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` };
       }
       return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
@@ -575,15 +575,17 @@ export class ExchangeTrader {
     }
     if (!this.#maySubmit() || !currentSignal(this.#client.now(), signal)) return '[SCALP_EXPIRED] Tín hiệu đã hết hạn hoặc bot đã dừng.';
 
-    const sameCandle = this.#reviewed?.candleTime === signal.candleTime;
-    if (!sameCandle) {
-      if (triggered) return '[SCALP_UNREVIEWED] Giá đã qua điểm kích hoạt trước khi có AI duyệt.';
+    let review = this.#reviewed?.candleTime === signal.candleTime ? this.#reviewed : null;
+    let contract;
+    if (!review) {
       await this.#checkFlatAccount();
-      const contract = await this.#contract();
+      contract = await this.#contract();
       const spread = quote.askUnits - quote.bidUnits;
       const long = signal.side === 'LONG';
       const trigger = positiveUnits(signal.scalp.triggerPrice, long ? 'up' : 'down');
-      const estimatedEntry = long ? trigger + spread : trigger - spread;
+      const estimatedEntry = long
+        ? (triggered ? quote.askUnits : trigger + spread)
+        : (triggered ? quote.bidUnits : trigger - spread);
       const allowedStops = signal.scalp.stopPrices.filter(aiStopPrice => {
         try {
           plan(this.#symbol, signal.referencePrice, { ...signal, aiStopPrice }, estimatedEntry,
@@ -599,23 +601,21 @@ export class ExchangeTrader {
       if (!this.#maySubmit() || !currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
         return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
       }
-      const review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint);
-      return review.approved ? `[SCALP_ARMED] ${review.message} Chờ giá kích hoạt M1 ở ${signal.scalp.triggerPrice}.` : `[SCALP_AI] ${review.message}`;
+      review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint);
     }
 
-    const review = this.#reviewed;
     if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
     if (!review.approved) return `[SCALP_AI] ${review.message}`;
     if (!currentSignal(this.#client.now(), review.signal)) return '[SCALP_EXPIRED] Phê duyệt AI đã hết hạn.';
     if (!triggered) return `[SCALP_ARMED] ${review.message} Chờ giá kích hoạt M1 ở ${signal.scalp.triggerPrice}.`;
 
     await this.#checkFlatAccount();
-    const contract = await this.#contract();
+    contract ??= await this.#contract();
     await this.#client.syncClock();
     const fresh = await this.#quote(true);
     const confirmed = inspectScalp(snapshot, fresh);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
-      if (['SCALP_INVALIDATED', 'SCALP_LATE'].includes(confirmed.code)) {
+      if (confirmed.code === 'SCALP_INVALIDATED') {
         this.#reviewed = { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` };
       }
       return `[SCALP_RECHECK] ${confirmed.reason ?? 'Báo giá mới chưa xác nhận điểm kích hoạt đã duyệt.'}`;
