@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_OPENAI_MODEL, OpenAIAnalysisError, OpenAIAnalyzer } from '../src/ai.mjs';
-import { H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
+import { H1_MS, H4_MS, M1_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const DECISION_TIME = H4_MS * 125_000;
 const SECRET = 'fixture-api-key';
@@ -115,6 +115,38 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
   input.snapshot.m5.push({ ...input.snapshot.m5.at(-1), openTime: DECISION_TIME });
   await assert.rejects(analyzer.analyze(input), /Tín hiệu M5/);
   assert.equal(requests, 2);
+});
+
+test('scalp sends only the approved stop choices, bid/ask and computed indicators for M1 preapproval', async () => {
+  const context = market({
+    side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
+    scalp: { h4: 'SHORT', h1: 'LONG', level: 100, triggerPrice: 104, barrier: 112, targetPrice: 111,
+      stopPrices: [98.5, 99], private: OMIT },
+    allowedStops: [99], book: { bid: 103, ask: 103.1, private: OMIT },
+    indicators: { rsi14: 51, previousRsi14: 45, atr14M5: 2, atr14M15: 5, ema20M5: 102,
+      ema20H1: 101, ema50H1: 100, relativeVolumeM5: 1.2, private: OMIT },
+  });
+  context.snapshot.m1 = candles(M1_MS);
+  context.snapshot.m5 = candles(M5_MS);
+  let chosenStop = 99;
+  const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async (_url, request) => {
+    const body = JSON.parse(request.body);
+    const input = JSON.parse(body.input);
+    assert.match(body.instructions, /H1 xác định hướng/);
+    assert.doesNotMatch(body.input, new RegExp(OMIT));
+    assert.equal(input.candidate.timeframe, 'M1');
+    assert.equal(input.candidate.h4, 'SHORT');
+    assert.deepEqual(input.candidate.stopChoices, [99]);
+    assert.equal(input.candidate.indicators.rsi14, 51);
+    assert.deepEqual(input.candidate.book, { bid: 103, ask: 103.1 });
+    assert.equal(input.candles.m1.at(-1)[0], DECISION_TIME - M1_MS);
+    return Response.json(message([{ type: 'output_text', text: JSON.stringify({
+      decision: 'approve', reason: 'H1 giữ được vùng hồi.', stopLossPrice: chosenStop,
+    }) }]));
+  } });
+  assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
+  chosenStop = 98.5;
+  await assert.rejects(analyzer.analyze(context), /SL ngoài danh sách/);
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {

@@ -1,4 +1,4 @@
-import { H1_MS, H4_MS, M5_MS, M15_MS } from './strategy.mjs';
+import { H1_MS, H4_MS, M1_MS, M5_MS, M15_MS } from './strategy.mjs';
 
 export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
 
@@ -49,6 +49,16 @@ const M5_STOP_INSTRUCTIONS = [
   'Ưu tiên điểm mà nếu giá chạm thì giả thuyết vào lệnh mất hiệu lực. Nếu thiếu điểm phù hợp, chọn skip và đặt stopLossPrice là null.',
   'Bot tự tính TP theo tỷ lệ lợi nhuận/rủi ro từ khoảng cách tới SL đã chọn.',
 ].join(' ');
+const SCALP_INSTRUCTIONS = [
+  'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX trước khi giá chạm mức kích hoạt M1.',
+  'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
+  'H1 xác định hướng. Nếu H4 ngược hướng, xét lực nhịp hồi, cấu trúc và vùng cản. Có thể duyệt nếu dữ liệu vẫn ủng hộ một nhịp scalp theo H1.',
+  'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 so với trung vị 20 nến trước.',
+  'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
+  'Chọn approve khi giá có khả năng giữ cấu trúc và vùng còn đủ rõ. Khi duyệt, sao chép chính xác một số trong stopChoices vào stopLossPrice.',
+  'Chọn skip nếu cấu trúc yếu, giá bị từ chối ở vùng, vùng cản mạnh hoặc dữ liệu thiếu. Khi skip, trả stopLossPrice là null.',
+  'Nêu lý do cụ thể bằng tiếng Việt, tối đa 300 ký tự. Mọi giá và thời gian trong dữ liệu chỉ dùng để phân tích.',
+].join(' ');
 
 export class OpenAIAnalysisError extends Error {
   constructor(message) {
@@ -75,6 +85,35 @@ function candleRows(candles, count, interval, decisionTime) {
   });
 }
 
+function scalpInput(symbol, snapshot, signal, latest) {
+  const { side, candleTime, observedAt, scalp, allowedStops, indicators, book } = signal;
+  const { h4, h1, level, triggerPrice, barrier, targetPrice, stopPrices } = scalp;
+  const { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 } = indicators ?? {};
+  const features = { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 };
+  const { bid, ask } = book ?? {};
+  if (!['LONG', 'SHORT'].includes(side) || side !== h1 || !['LONG', 'SHORT', 'NEUTRAL'].includes(h4)
+      || !Number.isSafeInteger(observedAt) || observedAt < latest + M15_MS || candleTime !== observedAt - observedAt % M5_MS
+      || snapshot.m1?.at(-1)?.openTime !== candleTime - M1_MS || snapshot.m5?.at(-1)?.openTime !== candleTime - M5_MS
+      || ![level, triggerPrice, barrier, targetPrice, bid, ask].every(value => Number.isFinite(value) && value > 0)
+      || ask < bid || !Object.values(features).every(value => Number.isFinite(value) && value >= 0)
+      || !Array.isArray(stopPrices) || !Array.isArray(allowedStops) || allowedStops.length < 1 || allowedStops.length > 2
+      || !allowedStops.every(stop => Number.isFinite(stop) && stop > 0 && stopPrices.includes(stop))) {
+    throw new OpenAIAnalysisError('Dữ liệu chờ vào lệnh scalp gửi AI không hợp lệ.');
+  }
+  return {
+    symbol,
+    candles: {
+      h4: candleRows(snapshot.h4, 12, H4_MS, observedAt),
+      h1: candleRows(snapshot.h1, 18, H1_MS, observedAt),
+      m15: candleRows(snapshot.m15, 24, M15_MS, observedAt),
+      m5: candleRows(snapshot.m5, 18, M5_MS, observedAt),
+      m1: candleRows(snapshot.m1, 10, M1_MS, candleTime),
+    },
+    candidate: { timeframe: 'M1', side, observedAt, h4, h1, level, triggerPrice, barrier, targetPrice,
+      stopChoices: allowedStops, indicators: features, book: { bid, ask } },
+  };
+}
+
 function marketInput(symbol, snapshot, signal) {
   if (typeof symbol !== 'string' || !/^[A-Z0-9]{1,30}-USDT$/.test(symbol)) {
     throw new OpenAIAnalysisError('Mã hợp đồng gửi phân tích AI không hợp lệ.');
@@ -83,6 +122,7 @@ function marketInput(symbol, snapshot, signal) {
   if (!Number.isSafeInteger(latest) || latest <= 0 || !Number.isSafeInteger(latest + M15_MS)) {
     throw new OpenAIAnalysisError('Thiếu thời điểm nến M15 đã đóng để phân tích AI.');
   }
+  if (signal?.scalp) return scalpInput(symbol, snapshot, signal, latest);
   let candidate = null;
   let decisionTime = latest + M15_MS;
   let m5;
@@ -214,17 +254,19 @@ export class OpenAIAnalyzer {
 
   async analyze({ symbol, snapshot, signal, signalAbort } = {}) {
     const input = marketInput(symbol, snapshot, signal);
+    const scalp = input.candidate?.timeframe === 'M1';
     const m5 = input.candidate?.timeframe === 'M5';
+    const withStop = scalp || m5;
     const body = {
       model: this.#model,
-      instructions: m5 ? `${INSTRUCTIONS} ${M5_STOP_INSTRUCTIONS}` : INSTRUCTIONS,
+      instructions: scalp ? SCALP_INSTRUCTIONS : m5 ? `${INSTRUCTIONS} ${M5_STOP_INSTRUCTIONS}` : INSTRUCTIONS,
       input: JSON.stringify(input),
       store: false,
       max_output_tokens: 300,
-      text: { format: m5 ? M5_FORMAT : FORMAT },
+      text: { format: withStop ? M5_FORMAT : FORMAT },
     };
     if (this.#model === DEFAULT_OPENAI_MODEL) body.reasoning = { effort: 'none' };
-    const timeout = AbortSignal.timeout(TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(scalp ? 12_000 : TIMEOUT_MS);
     const requestSignal = signalAbort ? AbortSignal.any([timeout, signalAbort]) : timeout;
     try {
       requestSignal.throwIfAborted();
@@ -242,8 +284,11 @@ export class OpenAIAnalyzer {
         await response.body?.cancel().catch(() => {});
         throw new OpenAIAnalysisError('OpenAI trả HTTP ' + response.status + ' khi phân tích.');
       }
-      const decision = readDecision(await readResponse(response), m5);
+      const decision = readDecision(await readResponse(response), withStop);
       requestSignal.throwIfAborted();
+      if (scalp && decision.decision === 'approve' && !input.candidate.stopChoices.includes(decision.stopLossPrice)) {
+        throw new OpenAIAnalysisError('OpenAI chọn điểm SL ngoài danh sách được phép.');
+      }
       if (input.candidate === null && decision.decision === 'approve') {
         return { decision: 'skip', reason: 'Chiến lược H4/H1/M15 chưa phát hiện tín hiệu.' };
       }

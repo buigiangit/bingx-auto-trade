@@ -70,8 +70,8 @@ test('a disconnected write surfaces one failure without repeating the order', as
 
 test('market snapshot shares the exchange cutoff and omits forming candles', async () => {
   const serverTime = 1_796_472_000_000 + 2_000;
-  const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000, '5m': 300_000 };
-  const candle = time => ({ time, open: '10.2', high: '12', low: '9', close: '11' });
+  const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000, '5m': 300_000, '1m': 60_000 };
+  const candle = time => ({ time, open: '10.2', high: '12', low: '9', close: '11', volume: '13.5' });
   const client = new BingXClient({
     fetchImpl: async (url, options) => {
       assert.equal(options.headers['X-BX-APIKEY'], undefined);
@@ -96,4 +96,23 @@ test('market snapshot shares the exchange cutoff and omits forming candles', asy
     assert.equal(rows[0].open, 10.2);
     assert.ok(rows.every((row, index) => index === 0 || rows[index - 1].openTime < row.openTime));
   }
+});
+
+test('scalp snapshots anchor M1 to the M5 boundary and preserve candle volume', async () => {
+  const boundary = 1_796_472_000_000;
+  const serverTime = boundary + 125_000;
+  const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000, '5m': 300_000, '1m': 60_000 };
+  const client = new BingXClient({ fetchImpl: async url => {
+    if (url.endsWith('/server/time')) return Response.json({ code: 0, data: { serverTime } });
+    const width = widths[new URL(url).searchParams.get('interval')];
+    const forming = Math.floor(serverTime / width) * width;
+    const data = Array.from({ length: 5 }, (_, index) => ({
+      time: forming - index * width, open: '10', high: '12', low: '9', close: '11', volume: '13.5',
+    }));
+    return Response.json({ code: 0, data });
+  } });
+  const snapshot = await client.snapshot('BTC-USDT', { includeM5: true, includeM1: true });
+  assert.equal(snapshot.m1.at(-1).openTime, boundary - widths['1m']);
+  assert.equal(snapshot.m5.at(-1).openTime, boundary - widths['5m']);
+  assert.equal(snapshot.m5.at(-1).volume, 13.5);
 });

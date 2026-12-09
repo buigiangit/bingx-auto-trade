@@ -8,7 +8,7 @@ import { OpenAIAnalysisError } from '../src/ai.mjs';
 import { BingXError } from '../src/bingx.mjs';
 import { ExchangeTrader } from '../src/exchange.mjs';
 import { StateFile } from '../src/state.mjs';
-import { H1_MS, H4_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
+import { H1_MS, H4_MS, M1_MS, M5_MS, M15_MS } from '../src/strategy.mjs';
 
 const CLOSE_TIME = 400 * H4_MS;
 const SYMBOL = 'BTC-USDT';
@@ -298,6 +298,97 @@ test('reports missing entry conditions and BingX rate limiting without submittin
     trader.close();
   }
 });
+
+function scalpSnapshot(direction, barrier = 1016) {
+  const mirror = price => 1000 + direction * (price - 1000);
+  const m15Prices = Array(30).fill(barrier);
+  m15Prices[20] = barrier + 2;
+  m15Prices[24] = 1001;
+  const m5 = candles(M5_MS, Array.from({ length: 60 }, (_, index) => mirror(1004 + 0.1 * (index % 2))));
+  const pullback = m5.at(-1);
+  Object.assign(pullback, { open: mirror(1003), close: mirror(1001),
+    low: Math.min(mirror(1000), mirror(1007)), high: Math.max(mirror(1000), mirror(1007)) });
+  return {
+    h4: snapshot(-direction).h4, h1: snapshot(direction).h1,
+    m15: candles(M15_MS, m15Prices.map(mirror)),
+    m5: m5.map((bar, index) => ({ ...bar, volume: index === 59 ? 150 : 100 })),
+    m1: candles(M1_MS, [1002, 1003, 1002, 1001.9, 1002.5].map(mirror)),
+  };
+}
+
+function scalpMarket(client, direction, scenario) {
+  client.time = CLOSE_TIME + 15_000;
+  client.snapshot = async (_symbol, options) => {
+    assert.equal(options.includeM1, true);
+    return scalpSnapshot(direction, scenario === 'cost' ? 1005 : undefined);
+  };
+  const publicGet = client.publicGet;
+  client.book = [];
+  client.publicGet = async function (path) {
+    if (!path.endsWith('/bookTicker')) return publicGet.call(this, path);
+    const [offset, spread = 0.1, age = 1000] = this.book.shift() ?? assert.fail('Unexpected book fetch');
+    const price = 1000 + direction * offset;
+    const bid = direction === 1 ? price : price - spread;
+    const ask = direction === 1 ? price + spread : price;
+    this.quotePrice = direction === 1 ? ask : bid;
+    return { book_ticker: { symbol: SYMBOL, bid_price: String(bid), ask_price: String(ask), time: this.time - age } };
+  };
+}
+
+for (const { side, scenario } of [
+  { side: 'LONG', scenario: 'fill' }, { side: 'SHORT', scenario: 'fill' },
+  { side: 'LONG', scenario: 'recheck' }, { side: 'LONG', scenario: 'cost' },
+  { side: 'LONG', scenario: 'invalid-stop' }, { side: 'LONG', scenario: 'expired' },
+  { side: 'LONG', scenario: 'spread' },
+]) {
+  test(`scalp ${side} ${scenario} uses preapproval and the executable bid or ask`, async t => {
+    const direction = side === 'LONG' ? 1 : -1;
+    let reviews = 0;
+    const { create, client, state } = makeExchange(t, {
+      side, intrabar: true, entryMode: 'scalp',
+      async entryFilter({ signal }) {
+        reviews++;
+        assert.equal(signal.side, side);
+        assert.equal(signal.scalp.h4, side === 'LONG' ? 'SHORT' : 'LONG');
+        assert.equal(signal.scalp.triggerPrice, 1000 + direction * 3.5);
+        assert.equal(signal.indicators.relativeVolumeM5, 1.5);
+        assert.ok(signal.indicators.rsi14 > 0 && signal.indicators.rsi14 < 100);
+        assert.equal(state().intent, null);
+        return { decision: 'approve', reason: 'Vùng M15 giữ được.',
+          stopLossPrice: scenario === 'invalid-stop' ? 10 : signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, direction, scenario);
+    client.book.push([3.15, scenario === 'spread' ? 0.6 : 0.1]);
+    const trader = create();
+    try {
+      const first = await trader.cycle();
+      assert.equal(client.submissions.length, 0);
+      assert.equal(reviews, ['cost', 'spread'].includes(scenario) ? 0 : 1);
+      if (scenario === 'cost') return assert.match(first, /\[SCALP_COST\]/);
+      if (scenario === 'spread') return assert.match(first, /\[SCALP_SPREAD\]/);
+      if (scenario === 'invalid-stop') return assert.match(first, /SL ngoài các mức/);
+      assert.match(first, /\[SCALP_ARMED\]/);
+      if (scenario === 'expired') client.time += 121_000;
+      client.book.push([3.6], [scenario === 'recheck' ? 3.2 : 3.65]);
+      const second = await trader.cycle();
+      assert.equal(reviews, 1);
+      if (scenario === 'fill') {
+        assert.match(second, /đã xác nhận SL\/TP/);
+        assert.equal(client.submissions.length, 1);
+        assert.equal(state().intent.state, 'protected');
+        const take = JSON.parse(client.submissions[0].takeProfit).stopPrice;
+        assert.ok(direction * (take - 1000) > 15);
+      } else {
+        assert.match(second, scenario === 'expired' ? /\[SCALP_EXPIRED\]/ : /\[SCALP_RECHECK\]/);
+        assert.equal(client.submissions.length, 0);
+        assert.equal(state().intent, null);
+      }
+    } finally {
+      trader.close();
+    }
+  });
+}
 
 test('VST early mode sends an AI-approved breakout only if the fresh quote confirms the same setup', async t => {
   for (const [finalPrice, expectedOrders, expectedLog] of [

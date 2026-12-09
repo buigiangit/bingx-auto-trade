@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { H1_MS, H4_MS, M5_MS, M15_MS } from './strategy.mjs';
+import { H1_MS, H4_MS, M1_MS, M5_MS, M15_MS } from './strategy.mjs';
 
 const HOSTS = {
   paper: 'https://open-api.bingx.com',
@@ -11,7 +11,7 @@ const HOSTS = {
 const SERVER_TIME = '/openApi/swap/v2/server/time';
 const KLINES = '/openApi/swap/v3/quote/klines';
 const TRADE_ORDER = '/openApi/swap/v2/trade/order';
-const INTERVAL_MS = { '4h': H4_MS, '1h': H1_MS, '15m': M15_MS, '5m': M5_MS };
+const INTERVAL_MS = { '4h': H4_MS, '1h': H1_MS, '15m': M15_MS, '5m': M5_MS, '1m': M1_MS };
 const HISTORY = 320;
 const KLINE_SPACING_MS = 1_500;
 const KLINE_BACKOFF_MS = 5_000;
@@ -72,6 +72,10 @@ function closedCandles(rows, interval, cutoff) {
       openTime: row.time, open: price(row.open), high: price(row.high),
       low: price(row.low), close: price(row.close),
     };
+    if (typeof row.volume === 'number' || (typeof row.volume === 'string' && row.volume.trim())) {
+      const volume = Number(row.volume);
+      if (Number.isFinite(volume) && volume >= 0) candle.volume = volume;
+    }
     if (candle.low > Math.min(candle.open, candle.close)
         || candle.high < Math.max(candle.open, candle.close) || candles.has(row.time)) {
       throw new BingXError('BingX trả dữ liệu nến không nhất quán cho khung ' + interval + '.');
@@ -168,7 +172,7 @@ export class BingXClient {
     return this.#clock.serverTime + Math.floor(performance.now() - this.#clock.midpoint);
   }
 
-  async snapshot(symbol, { includeM5 = false, reuseClock = false } = {}) {
+  async snapshot(symbol, { includeM5 = false, includeM1 = false, reuseClock = false } = {}) {
     if (typeof symbol !== 'string' || !/^[A-Z0-9]+-USDT$/.test(symbol)) {
       throw new BingXError('Cặp BingX phải có dạng BTC-USDT.');
     }
@@ -179,11 +183,13 @@ export class BingXClient {
     const h4 = await this.#candles('4h', symbol, cutoff);
     const h1 = await this.#candles('1h', symbol, cutoff);
     const m15 = await this.#candles('15m', symbol, cutoff);
-    if (includeM5) {
-      const m5 = await this.#candles('5m', symbol, cutoff);
-      return { h4, h1, m15, m5 };
-    }
-    return { h4, h1, m15 };
+    if (!includeM5 && !includeM1) return { h4, h1, m15 };
+    const m5 = await this.#candles('5m', symbol, cutoff);
+    if (!includeM1) return { h4, h1, m15, m5 };
+    // Anchor M1 to the current M5 boundary so the approved trigger stays fixed.
+    const m5Boundary = cutoff - cutoff % M5_MS;
+    const m1 = await this.#candles('1m', symbol, m5Boundary);
+    return { h4, h1, m15, m5, m1 };
   }
 
   #candles(interval, symbol, cutoff) {
