@@ -210,6 +210,58 @@ test('preserves the AI entry reason for a confirmed fill after a restart', async
   }
 });
 
+test('recovers a filled LIVE order that closed before protection was verified', async t => {
+  const { create, client, state } = makeExchange(t, { mode: 'live', side: 'SHORT' });
+  client.timeout = true;
+  const first = create();
+  try {
+    await assert.rejects(first.cycle(), /order unknown.*write timeout/);
+    assert.equal(state().intent.state, 'awaiting');
+  } finally {
+    first.close();
+  }
+
+  client.fill();
+  const opened = client.positions;
+  client.positions = [];
+  client.orders = client.orders.slice(0, 1);
+
+  const restarted = create();
+  try {
+    await assert.rejects(restarted.cycle(), /không còn vị thế nhưng vẫn có lệnh đang mở/);
+    assert.equal(state().intent.state, 'awaiting');
+    assert.equal(restarted.canScanFast, false);
+
+    client.orders = [];
+    client.order.status = 'PARTIALLY_FILLED';
+    client.order.executedQty = '0.0001';
+    await assert.rejects(restarted.cycle(), /Chưa xác nhận lệnh khớp đủ/);
+    assert.equal(state().intent.state, 'awaiting');
+    client.order.status = 'FILLED';
+    client.order.executedQty = client.order.origQty;
+
+    const signedGet = client.signedGet;
+    let positionReads = 0;
+    client.signedGet = function (path) {
+      if (path.endsWith('/positions') && ++positionReads === 2) this.positions = opened;
+      return signedGet.call(this, path);
+    };
+    await assert.rejects(restarted.cycle(), /đang có vị thế/);
+    assert.equal(state().intent.state, 'awaiting');
+    assert.equal(client.submissions.length, 1);
+
+    client.signedGet = signedGet;
+    client.positions = [];
+    assert.match(await restarted.cycle(), /đã đóng/);
+    assert.equal(state().intent.state, 'complete');
+    assert.equal(restarted.canScanFast, true);
+    assert.match(await restarted.cycle(), /đã xử lý tín hiệu/);
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    restarted.close();
+  }
+});
+
 test('stale quotes and a shutdown after reservation produce no POST', async (t) => {
   let checks = 0;
   const { create, client, state } = makeExchange(t, { maySubmit: () => ++checks === 1 });

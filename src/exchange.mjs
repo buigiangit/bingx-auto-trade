@@ -19,6 +19,7 @@ const M5_SIGNAL_AGE_MS = 45_000;
 const QUOTE_AGE_MS = 5_000;
 const QUOTE_SPACING_MS = 1_200;
 const DIRECTION_RETRY_MS = 60_000;
+const FLAT_RECHECK_MS = 2_000;
 const SCALE = 18;
 const UNIT = 10n ** BigInt(SCALE);
 const BPS = 10_000n;
@@ -536,18 +537,28 @@ export class ExchangeTrader {
   async #verifyProtection(intent, order, executed, quantity) {
     const orders = await this.#orders();
     const positions = await this.#positions();
+    const filled = order.status === 'FILLED' && executed === quantity;
     if (!orders.length && !positions.length) {
       if (['CANCELLED', 'FAILED'].includes(order.status) && executed === 0n) {
         this.#save({ ...intent, state: 'complete' });
         return { message: `Lệnh ${this.#mode} ${intent.clientId} kết thúc mà không khớp.` };
       }
-      if (order.status === 'FILLED' && executed === quantity && intent.state === 'protected') {
+      if (filled) {
+        if (intent.state === 'awaiting') {
+          // The position can close before we ever observe both protective orders.
+          // Recheck in case the position or its orders have not appeared yet.
+          await pause(FLAT_RECHECK_MS);
+          await this.#checkFlatAccount();
+        }
         this.#save({ ...intent, state: 'complete' });
         return { message: `Vị thế ${this.#mode} ${intent.clientId} đã đóng.` };
       }
     }
 
-    if (order.status !== 'FILLED' || executed !== quantity || positions.length !== 1) {
+    if (filled && !positions.length && orders.length) {
+      throw new Error(`${this.#symbol} không còn vị thế nhưng vẫn có lệnh đang mở. Bot chờ đối soát trước khi vào lệnh mới.`);
+    }
+    if (!filled || positions.length !== 1) {
       throw new Error('Chưa xác nhận lệnh khớp đủ và đúng một vị thế.');
     }
     const [position] = positions;
