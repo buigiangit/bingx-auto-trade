@@ -24,6 +24,7 @@ const UNIT = 10n ** BigInt(SCALE);
 const BPS = 10_000n;
 const ESTIMATED_TAKER_FEE_BPS = 5n;
 const ESTIMATED_SLIPPAGE_BPS = 5n;
+const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
 
@@ -158,9 +159,10 @@ function aiStopProblem(signal, price) {
   return null;
 }
 
-function displayReason(reason) {
+function displayReason(reason, maxLength = 240) {
   if (typeof reason !== 'string') return '';
-  return reason.slice(0, 240).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  return reason.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/gu, ' ')
+    .slice(0, maxLength).toWellFormed().trim();
 }
 
 function orderIdentity(value) {
@@ -246,6 +248,7 @@ function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contr
     clientId: clientId(symbol, signal.candleTime),
     side: signal.side,
     ...(scalp ? { pullbackOpenTime: signal.scalp.pullbackOpenTime } : {}),
+    ...(signal.aiReason !== undefined ? { aiReason: signal.aiReason } : {}),
     quantity: fixedString(quantity, quantityScale),
     stop: fixedString(stopTicks, priceScale),
     target: fixedString(targetTicks, priceScale),
@@ -270,6 +273,7 @@ function validateIntent(intent, symbol) {
       || intent.clientId !== clientId(symbol, intent.candleTime)
       || (intent.pullbackOpenTime !== undefined
         && ![intent.candleTime - M5_MS, intent.candleTime - 2 * M5_MS].includes(intent.pullbackOpenTime))
+      || (intent.aiReason !== undefined && (!intent.aiReason || intent.aiReason !== displayReason(intent.aiReason, MAX_ENTRY_REASON_CHARS)))
       || ![intent.quantity, intent.stop, intent.target].every((value) => /^\d+(?:\.\d+)?$/.test(value))) {
     throw new Error('Tệp trạng thái lệnh BingX không hợp lệ.');
   }
@@ -520,6 +524,7 @@ export class ExchangeTrader {
           id: `${this.#state.accountHash}:${intent.clientId}`, clientId: intent.clientId,
           symbol: this.#symbol, mode: this.#mode, side: intent.side,
           entry: order.avgPrice, quantity: intent.quantity, stop: intent.stop, target: intent.target,
+          ...(intent.aiReason !== undefined ? { aiReason: intent.aiReason } : {}),
           protectionConfirmed: reconciled?.protectionConfirmed === true,
         });
       }
@@ -772,7 +777,7 @@ export class ExchangeTrader {
         onRequest: () => this.#writeReview('AI_REQUEST', label, 'Bắt đầu gửi tín hiệu tới OpenAI.'),
       });
       if (result && typeof result === 'object' && !Array.isArray(result)) {
-        const reason = displayReason(result.reason);
+        const reason = displayReason(result.reason, MAX_ENTRY_REASON_CHARS);
         if (reason && result.decision === 'approve') {
           const problem = signal.scalp
             ? (signal.allowedStops.includes(result.stopLossPrice) ? null : 'ngoài các mức đã kiểm tra')
@@ -783,7 +788,8 @@ export class ExchangeTrader {
             approved = true;
             code = 'AI_APPROVE';
             message = `AI chấp thuận tín hiệu. ${reason}`;
-            if (signal.observedAt !== undefined) approvedSignal = { ...signal, aiStopPrice: result.stopLossPrice };
+            approvedSignal = { ...signal, aiReason: reason,
+              ...(signal.observedAt !== undefined ? { aiStopPrice: result.stopLossPrice } : {}) };
           }
         } else if (reason && result.decision === 'skip') {
           code = 'AI_SKIP';

@@ -4,6 +4,21 @@ import { StateFile } from './state.mjs';
 const RETRY_MS = 10_000;
 const SEND_TIMEOUT_MS = 5_000;
 const RECENT_LIMIT = 128;
+const DISCLAIMER_FOOTER = '\n\n⚠️ Từ chối trách nhiệm\n'
+  + 'Thông báo do bot tạo và chỉ dùng để tham khảo. Giao dịch có thể gây thua lỗ. '
+  + 'Bạn tự quyết định và chịu trách nhiệm về giao dịch của mình.';
+
+function reasonLine(mode, aiReason) {
+  const reason = aiReason || (mode === 'VST' ? 'Lệnh BingX VST chưa có lý do AI được lưu.' : 'Lệnh này chưa có lý do AI được lưu.');
+  return `📝 Lý do: ${reason}`;
+}
+
+function updatePendingText(text) {
+  if (text.endsWith(DISCLAIMER_FOOTER)) return text;
+  const message = text.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/,
+    (_suffix, mode) => `\n\n${reasonLine(mode)}`);
+  return message + DISCLAIMER_FOOTER;
+}
 
 function decimal(value) {
   const text = String(value);
@@ -14,7 +29,7 @@ function decimal(value) {
 }
 
 export function formatFill(fill) {
-  const { symbol, side, mode, protectionConfirmed, clientId } = fill;
+  const { symbol, side, mode, clientId, aiReason } = fill;
   if (!/^[A-Z0-9]{1,30}-USDT$/.test(symbol) || !['LONG', 'SHORT'].includes(side)
       || !['LIVE', 'VST'].includes(mode) || !/^bingx-[a-f0-9]{32}$/.test(clientId)) {
     throw new Error('Thông tin lệnh khớp không hợp lệ.');
@@ -23,13 +38,11 @@ export function formatFill(fill) {
   const entry = decimal(fill.entry);
   const stop = decimal(fill.stop);
   const target = decimal(fill.target);
-  const quantity = decimal(fill.quantity);
-  const protection = protectionConfirmed ? '✅ SL/TP đã xác nhận' : '⚠️ SL/TP gửi kèm · BingX đang được đối soát';
   return [
     `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}`,
     '', `👉 Entry: ${entry} USDT`, '', `👉 Stoploss: ${stop} USDT`, '', `👉 TP: ${target} USDT`, '',
-    `📌 Đã khớp ${quantity} ${base} · BingX ${mode}`, protection, `Mã lệnh ${clientId}`,
-  ].join('\n');
+    reasonLine(mode, aiReason),
+  ].join('\n') + DISCLAIMER_FOOTER;
 }
 
 export function makeTelegramNotifier({ env, statePath, log, fetchImpl = globalThis.fetch }) {
@@ -78,7 +91,7 @@ export function makeTelegramNotifier({ env, statePath, log, fetchImpl = globalTh
         const response = await fetchImpl(url, {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: chatId, text }),
+          body: JSON.stringify({ chat_id: chatId, text: updatePendingText(text) }),
         });
         const body = await response.json().catch(() => null);
         if (!response.ok || body?.ok !== true) {
