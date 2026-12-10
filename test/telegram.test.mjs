@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,15 +10,17 @@ const ID = 'bingx-abcdef0123456789abcdef0123456789';
 const TOKEN = '123456:abcdefghijklmnopqrstuvwxyzABC123';
 const CHAT = '-1001001001001';
 const fill = { id: `account:${ID}`, clientId: ID, symbol: 'BTC-USDT', side: 'LONG', mode: 'LIVE',
-  leverage: 10, entry: '47421.000', stop: '47280.0', target: '47650.0', quantity: '0.0020', protectionConfirmed: true };
+  entry: '47421.000', stop: '47280.0', target: '47650.0', quantity: '0.0020', protectionConfirmed: true,
+  aiReason: 'Nhịp hồi giữ vùng M15 và giá xác nhận trên M1.' };
 
-test('formats actual market fill and shows an accurate protection status', () => {
+test('formats actual market fill and ends with the AI entry reason', () => {
   assert.match(formatFill(fill), /^🟢 LONG Market  #BTC\n\n👉 Entry: 47421 USDT/);
   assert.match(formatFill(fill), /👉 Stoploss: 47280 USDT\n\n👉 TP: 47650 USDT/);
-  assert.match(formatFill(fill), /Đã khớp 0\.002 BTC · BingX LIVE\n✅ SL\/TP đã xác nhận/);
-  const short = formatFill({ ...fill, side: 'SHORT', protectionConfirmed: false });
+  assert.match(formatFill(fill), /📝 Lý do: Nhịp hồi giữ vùng M15 và giá xác nhận trên M1\.$/);
+  assert.doesNotMatch(formatFill(fill), /Đã khớp|BingX LIVE|Mã lệnh|đối soát/);
+  const short = formatFill({ ...fill, side: 'SHORT', mode: 'VST', aiReason: undefined });
   assert.match(short, /^🔴 SHORT Market  #BTC\n/);
-  assert.match(short, /đang được đối soát/);
+  assert.match(short, /Lý do: Lệnh BingX VST chưa có lý do AI được lưu\.$/);
 });
 
 test('keeps an unsent fill across restart and sends one message per confirmed fill', async t => {
@@ -46,6 +49,7 @@ test('keeps an unsent fill across restart and sends one message per confirmed fi
     const data = JSON.parse(init.body);
     assert.equal(data.chat_id, CHAT);
     assert.match(data.text, /Entry: 47421 USDT/);
+    assert.ok(data.text.endsWith(fill.aiReason));
     delivered.push(data.text);
     return Response.json({ ok: true, result: { message_id: 50 } });
   };
@@ -60,6 +64,26 @@ test('keeps an unsent fill across restart and sends one message per confirmed fi
   third.record({ ...fill, protectionConfirmed: false });
   await third.close();
   assert.equal(delivered.length, 1);
+});
+
+test('upgrades a queued legacy fill when only its old text was saved', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'telegram-notifier-legacy-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const statePath = join(directory, 'live.json');
+  const destination = createHash('sha256').update(`123456:${CHAT}`).digest('hex').slice(0, 20);
+  const legacy = `🔴 SHORT Market  #BTC\n\n👉 Entry: 100 USDT\n\n👉 Stoploss: 101 USDT\n\n👉 TP: 98 USDT\n\n📌 Đã khớp 0.002 BTC · BingX LIVE\n⚠️ SL/TP gửi kèm · BingX đang được đối soát\nMã lệnh ${ID}`;
+  writeFileSync(`${statePath}.telegram-${destination}.json`, JSON.stringify({ pending: [{ id: ID, text: legacy }], sent: [] }));
+  const messages = [];
+  const notifier = makeTelegramNotifier({ env: { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: CHAT }, statePath,
+    log() {}, async fetchImpl(_url, init) {
+      messages.push(JSON.parse(init.body).text);
+      return Response.json({ ok: true });
+    } });
+  notifier.start();
+  await notifier.close();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /TP: 98 USDT\n\n📝 Lý do: Lệnh này chưa có lý do AI được lưu\.$/);
+  assert.doesNotMatch(messages[0], /Đã khớp|đối soát|Mã lệnh/);
 });
 
 test('Telegram stays optional and a partial config reports only its variable names', () => {

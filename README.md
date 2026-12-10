@@ -177,7 +177,7 @@ Khi có RVOL từ 1,8x, phá vùng và đạt 80 điểm, bot quan sát việc g
 
 Thêm bot Telegram vào group và cấp quyền gửi tin. Thêm cả `TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID` vào **Environment** của worker Render rồi lưu và deploy. Dùng hai biến tương tự trong `.env` nếu chạy trên máy.
 
-Khi BingX xác nhận lệnh mở Market khớp đủ trong `live` hoặc `vst`, worker gửi một thông báo với giá khớp trung bình, khối lượng và SL/TP đã gửi kèm. Nếu chưa đối soát được SL/TP, tin nhắn hiển thị trạng thái này. Tin được lưu vào hàng đợi trên ổ đĩa để có thể thử lại. Telegram có thể nhận tin lặp nếu máy chủ đã nhận nhưng kết nối mất trước khi ứng dụng nhận xác nhận. [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage)
+Khi BingX xác nhận lệnh mở Market khớp đủ trong `live` hoặc `vst`, worker gửi hướng giao dịch, Entry, Stoploss, TP và lý do AI đã duyệt điểm vào. Lệnh thử VST dùng lý do nhận diện riêng. Tình trạng đối soát lệnh bảo vệ vẫn được ghi trong Render Logs. Tin được lưu vào hàng đợi trên ổ đĩa để có thể thử lại. Telegram có thể nhận tin lặp nếu máy chủ đã nhận nhưng kết nối mất trước khi ứng dụng nhận xác nhận. [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage)
 
 Nếu tự tạo worker thay vì dùng Blueprint, đặt **Build Command** là `npm test`, **Start Command** là `node src/render-worker.mjs`, chọn Node.js 24 và gắn Persistent Disk đúng đường dẫn `/var/data`. Worker dừng ngay nếu thiếu ổ đĩa. Khi Render dừng worker bình thường, bot xử lý `SIGTERM` để hoàn tất vòng hiện tại và nhả khóa trạng thái.
 

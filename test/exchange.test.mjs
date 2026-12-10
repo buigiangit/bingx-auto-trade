@@ -177,6 +177,39 @@ test('LIVE mock retains uncertain SHORT writes across restarts and never resubmi
   }
 });
 
+test('preserves the AI entry reason for a confirmed fill after a restart', async t => {
+  const fills = [];
+  let reviews = 0;
+  const reason = 'H1 cùng hướng và giá bật lại từ vùng M15.';
+  const { create, client, state } = makeExchange(t, { mode: 'live', onFill: fill => fills.push(fill),
+    async entryFilter() {
+      reviews++;
+      return { decision: 'approve', reason: 'H1 cùng hướng\nvà giá bật lại từ vùng M15.' };
+    },
+  });
+  client.timeout = true;
+  const first = create();
+  try {
+    await assert.rejects(first.cycle(), /order unknown.*write timeout/);
+    assert.equal(state().intent.state, 'awaiting');
+    assert.equal(state().intent.aiReason, reason);
+    assert.equal(fills.length, 0);
+  } finally {
+    first.close();
+  }
+  client.fill();
+  const restarted = create();
+  try {
+    assert.match(await restarted.cycle(), /đã xác nhận SL\/TP/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 1);
+    assert.equal(fills.length, 1);
+    assert.equal(fills[0].aiReason, reason);
+  } finally {
+    restarted.close();
+  }
+});
+
 test('stale quotes and a shutdown after reservation produce no POST', async (t) => {
   let checks = 0;
   const { create, client, state } = makeExchange(t, { maySubmit: () => ++checks === 1 });

@@ -5,6 +5,16 @@ const RETRY_MS = 10_000;
 const SEND_TIMEOUT_MS = 5_000;
 const RECENT_LIMIT = 128;
 
+function reasonLine(mode, aiReason) {
+  const reason = aiReason || (mode === 'VST' ? 'Lệnh BingX VST chưa có lý do AI được lưu.' : 'Lệnh này chưa có lý do AI được lưu.');
+  return `📝 Lý do: ${reason}`;
+}
+
+function updatePendingText(text) {
+  return text.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/, (_suffix, mode) =>
+    `\n\n${reasonLine(mode)}`);
+}
+
 function decimal(value) {
   const text = String(value);
   if (!/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(text) || !Number.isFinite(Number(text)) || Number(text) <= 0) {
@@ -14,7 +24,7 @@ function decimal(value) {
 }
 
 export function formatFill(fill) {
-  const { symbol, side, mode, protectionConfirmed, clientId } = fill;
+  const { symbol, side, mode, clientId, aiReason } = fill;
   if (!/^[A-Z0-9]{1,30}-USDT$/.test(symbol) || !['LONG', 'SHORT'].includes(side)
       || !['LIVE', 'VST'].includes(mode) || !/^bingx-[a-f0-9]{32}$/.test(clientId)) {
     throw new Error('Thông tin lệnh khớp không hợp lệ.');
@@ -23,12 +33,10 @@ export function formatFill(fill) {
   const entry = decimal(fill.entry);
   const stop = decimal(fill.stop);
   const target = decimal(fill.target);
-  const quantity = decimal(fill.quantity);
-  const protection = protectionConfirmed ? '✅ SL/TP đã xác nhận' : '⚠️ SL/TP gửi kèm · BingX đang được đối soát';
   return [
     `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}`,
     '', `👉 Entry: ${entry} USDT`, '', `👉 Stoploss: ${stop} USDT`, '', `👉 TP: ${target} USDT`, '',
-    `📌 Đã khớp ${quantity} ${base} · BingX ${mode}`, protection, `Mã lệnh ${clientId}`,
+    reasonLine(mode, aiReason),
   ].join('\n');
 }
 
@@ -78,7 +86,7 @@ export function makeTelegramNotifier({ env, statePath, log, fetchImpl = globalTh
         const response = await fetchImpl(url, {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: chatId, text }),
+          body: JSON.stringify({ chat_id: chatId, text: updatePendingText(text) }),
         });
         const body = await response.json().catch(() => null);
         if (!response.ok || body?.ok !== true) {
