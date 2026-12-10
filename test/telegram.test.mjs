@@ -9,18 +9,22 @@ import { formatFill, makeTelegramNotifier } from '../src/telegram.mjs';
 const ID = 'bingx-abcdef0123456789abcdef0123456789';
 const TOKEN = '123456:abcdefghijklmnopqrstuvwxyzABC123';
 const CHAT = '-1001001001001';
+const DISCLAIMER = '⚠️ Từ chối trách nhiệm\n'
+  + 'Thông báo do bot tạo và chỉ dùng để tham khảo. Giao dịch có thể gây thua lỗ. '
+  + 'Bạn tự quyết định và chịu trách nhiệm về giao dịch của mình.';
 const fill = { id: `account:${ID}`, clientId: ID, symbol: 'BTC-USDT', side: 'LONG', mode: 'LIVE',
   entry: '47421.000', stop: '47280.0', target: '47650.0', quantity: '0.0020', protectionConfirmed: true,
   aiReason: 'Nhịp hồi giữ vùng M15 và giá xác nhận trên M1.' };
 
-test('formats actual market fill and ends with the AI entry reason', () => {
-  assert.match(formatFill(fill), /^🟢 LONG Market  #BTC\n\n👉 Entry: 47421 USDT/);
-  assert.match(formatFill(fill), /👉 Stoploss: 47280 USDT\n\n👉 TP: 47650 USDT/);
-  assert.match(formatFill(fill), /📝 Lý do: Nhịp hồi giữ vùng M15 và giá xác nhận trên M1\.$/);
-  assert.doesNotMatch(formatFill(fill), /Đã khớp|BingX LIVE|Mã lệnh|đối soát/);
+test('formats actual market fills with the AI entry reason and disclaimer', () => {
+  const long = formatFill(fill);
+  assert.match(long, /^🟢 LONG Market  #BTC\n\n👉 Entry: 47421 USDT/);
+  assert.match(long, /👉 Stoploss: 47280 USDT\n\n👉 TP: 47650 USDT/);
+  assert.ok(long.endsWith(`📝 Lý do: ${fill.aiReason}\n\n${DISCLAIMER}`));
+  assert.doesNotMatch(long, /Đã khớp|BingX LIVE|Mã lệnh|đối soát/);
   const short = formatFill({ ...fill, side: 'SHORT', mode: 'VST', aiReason: undefined });
   assert.match(short, /^🔴 SHORT Market  #BTC\n/);
-  assert.match(short, /Lý do: Lệnh BingX VST chưa có lý do AI được lưu\.$/);
+  assert.ok(short.endsWith(`📝 Lý do: Lệnh BingX VST chưa có lý do AI được lưu.\n\n${DISCLAIMER}`));
 });
 
 test('keeps an unsent fill across restart and sends one message per confirmed fill', async t => {
@@ -48,8 +52,7 @@ test('keeps an unsent fill across restart and sends one message per confirmed fi
     assert.equal(init.redirect, 'error');
     const data = JSON.parse(init.body);
     assert.equal(data.chat_id, CHAT);
-    assert.match(data.text, /Entry: 47421 USDT/);
-    assert.ok(data.text.endsWith(fill.aiReason));
+    assert.equal(data.text, formatFill(fill));
     delivered.push(data.text);
     return Response.json({ ok: true, result: { message_id: 50 } });
   };
@@ -82,7 +85,7 @@ test('upgrades a queued legacy fill when only its old text was saved', async t =
   notifier.start();
   await notifier.close();
   assert.equal(messages.length, 1);
-  assert.match(messages[0], /TP: 98 USDT\n\n📝 Lý do: Lệnh này chưa có lý do AI được lưu\.$/);
+  assert.ok(messages[0].endsWith(`TP: 98 USDT\n\n📝 Lý do: Lệnh này chưa có lý do AI được lưu.\n\n${DISCLAIMER}`));
   assert.doesNotMatch(messages[0], /Đã khớp|đối soát|Mã lệnh/);
 });
 

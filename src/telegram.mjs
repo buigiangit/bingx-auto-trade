@@ -4,6 +4,9 @@ import { StateFile } from './state.mjs';
 const RETRY_MS = 10_000;
 const SEND_TIMEOUT_MS = 5_000;
 const RECENT_LIMIT = 128;
+const DISCLAIMER_FOOTER = '\n\n⚠️ Từ chối trách nhiệm\n'
+  + 'Thông báo do bot tạo và chỉ dùng để tham khảo. Giao dịch có thể gây thua lỗ. '
+  + 'Bạn tự quyết định và chịu trách nhiệm về giao dịch của mình.';
 
 function reasonLine(mode, aiReason) {
   const reason = aiReason || (mode === 'VST' ? 'Lệnh BingX VST chưa có lý do AI được lưu.' : 'Lệnh này chưa có lý do AI được lưu.');
@@ -11,8 +14,10 @@ function reasonLine(mode, aiReason) {
 }
 
 function updatePendingText(text) {
-  return text.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/, (_suffix, mode) =>
-    `\n\n${reasonLine(mode)}`);
+  if (text.endsWith(DISCLAIMER_FOOTER)) return text;
+  const message = text.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/,
+    (_suffix, mode) => `\n\n${reasonLine(mode)}`);
+  return message + DISCLAIMER_FOOTER;
 }
 
 function decimal(value) {
@@ -37,7 +42,7 @@ export function formatFill(fill) {
     `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}`,
     '', `👉 Entry: ${entry} USDT`, '', `👉 Stoploss: ${stop} USDT`, '', `👉 TP: ${target} USDT`, '',
     reasonLine(mode, aiReason),
-  ].join('\n');
+  ].join('\n') + DISCLAIMER_FOOTER;
 }
 
 export function makeTelegramNotifier({ env, statePath, log, fetchImpl = globalThis.fetch }) {
