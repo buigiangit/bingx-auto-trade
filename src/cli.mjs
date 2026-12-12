@@ -7,6 +7,7 @@ import { BingXClient } from './bingx.mjs';
 import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
 import { BingXPriceFeed } from './price-feed.mjs';
+import { SCALP_PROBABILITY_MODEL } from './scalp-probability.mjs';
 import { ENTRY_MODES, evaluate } from './strategy.mjs';
 import { makeTelegramNotifier } from './telegram.mjs';
 
@@ -206,6 +207,8 @@ export async function run(args, {
     const directionFilter = useAiDirection
       ? (context, { onRequest }) => ai.analyzer.analyzeDirection({ ...context, signalAbort: signal, onRequest })
       : undefined;
+    const probabilityModel = entryMode === 'combined' && symbol === SCALP_PROBABILITY_MODEL.symbol
+      && env.BINGX_PROBABILITY_ENTRY?.trim() === 'true' ? SCALP_PROBABILITY_MODEL : undefined;
     let cycle;
     if (command === 'paper') {
       const client = new BingXClient({ mode: 'paper' });
@@ -226,6 +229,7 @@ export async function run(args, {
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
+        probabilityModel,
         momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
           ? log : undefined,
       });
@@ -248,7 +252,7 @@ export async function run(args, {
       cycle = async () => logCycle(await trader.cycle());
     }
 
-    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`}${useAiDirection ? ' · AI chọn hướng' : ''} · ${statePath}`);
+    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`}${useAiDirection ? ' · AI chọn hướng' : ''}${probabilityModel ? ' · probability' : ''} · ${statePath}`);
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;

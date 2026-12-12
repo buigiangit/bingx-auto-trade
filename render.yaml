@@ -27,3 +27,5 @@ services:
         sync: false
       - key: BINGX_LIVE_COMBINED
         value: "true"
+      - key: BINGX_PROBABILITY_ENTRY
+        value: "true"
