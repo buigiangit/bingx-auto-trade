@@ -18,6 +18,7 @@ function decode(data) {
 export class BingXPriceFeed {
   #symbol;
   #topic;
+  #stream;
   #createSocket;
   #socket;
   #timer;
@@ -26,17 +27,21 @@ export class BingXPriceFeed {
   #backoffMs = 1_000;
   #latest;
   #version = 0;
+  #disconnects = 0;
   #events = new EventTarget();
 
-  constructor(symbol, { createSocket = url => new WebSocket(url) } = {}) {
+  constructor(symbol, { createSocket = url => new WebSocket(url), stream = 'lastPrice' } = {}) {
     if (!/^[A-Z0-9]{1,30}-USDT$/.test(symbol)) throw new Error('Mã hợp đồng WebSocket không hợp lệ.');
+    if (!['lastPrice', 'bookTicker'].includes(stream)) throw new Error('Luồng giá BingX không hợp lệ.');
     this.#symbol = symbol;
-    this.#topic = `${symbol}@lastPrice`;
+    this.#stream = stream;
+    this.#topic = `${symbol}@${stream}`;
     this.#createSocket = createSocket;
   }
 
   get latest() { return this.#latest; }
   get version() { return this.#version; }
+  get disconnects() { return this.#disconnects; }
 
   start() {
     if (this.#running) return;
@@ -102,6 +107,7 @@ export class BingXPriceFeed {
     clearTimeout(this.#watchdog);
     this.#socket = undefined;
     this.#latest = undefined;
+    this.#disconnects++;
     if (socket.readyState < 2) socket.close();
     if (this.#running) this.#reconnect();
   }
@@ -126,17 +132,32 @@ export class BingXPriceFeed {
       return;
     }
     if (data?.dataType !== this.#topic || data.data?.s !== this.#symbol) return;
-    const rawPrice = data.data.c;
-    const price = Number(rawPrice);
-    const timestamp = Number(data.data.E);
-    if (!['string', 'number'].includes(typeof rawPrice) || !Number.isFinite(price) || price <= 0
-        || !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp < (this.#latest?.timestamp ?? 0)) return;
+    const quote = this.#readQuote(data.data);
+    if (!quote || !Number.isSafeInteger(quote.timestamp)
+        || quote.timestamp <= 0 || quote.timestamp < (this.#latest?.timestamp ?? 0)) return;
 
     this.#monitor(socket, IDLE_MS);
     this.#backoffMs = 1_000;
-    if (this.#latest?.timestamp === timestamp && this.#latest?.price === price) return;
-    this.#latest = Object.freeze({ price, timestamp });
+    if (this.#latest && Object.entries(quote).every(([key, value]) => value === this.#latest[key])) return;
+    this.#latest = Object.freeze(quote);
     this.#version++;
     this.#events.dispatchEvent(new Event('price'));
   }
+
+  #readQuote(data) {
+    if (this.#stream === 'bookTicker') {
+      const bid = positivePrice(data.b);
+      const ask = positivePrice(data.a);
+      if (bid && ask && ask >= bid) return { bid, ask, timestamp: Number(data.T) };
+      return undefined;
+    }
+    const price = positivePrice(data.c);
+    return price ? { price, timestamp: Number(data.E) } : undefined;
+  }
+}
+
+function positivePrice(raw) {
+  if (!['string', 'number'].includes(typeof raw)) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
 }
