@@ -32,6 +32,14 @@ Hai nến M1 đã đóng cuối nến M5 trước xác định mức kích hoạ
 
 AI chọn SL từ các mức sau đỉnh hoặc đáy của nhịp hồi đã qua kiểm tra phí. TP nằm trước vùng cản M15 kế tiếp. Tỷ lệ TP/SL ước tính sau phí và trượt giá phải đạt ít nhất 1:1. `--reward-risk` áp dụng cho `strict` và `early`. Phê duyệt scalp có hiệu lực tối đa 120 giây và hết hạn khi sang nến M5 mới. Bot dùng bid để xác nhận LONG và ask để xác nhận SHORT. Giá vào được phép vượt mức kích hoạt tối đa 0,25 ATR M5. Nếu vượt quá, bot chờ giá hồi về phạm vi cho phép. Trước khi đặt lệnh, bot kiểm tra lại giá có thể khớp, spread, độ lệch so với điểm kích hoạt và tỷ lệ TP/SL sau phí.
 
+### Chạy chung các nhánh vào lệnh
+
+Chế độ `combined` quét scalp, breakout retest theo khối lượng, strict và early trong cùng vòng quét. Nếu tín hiệu đã kích hoạt ngược hướng, bot ghi `COMBINED_CONFLICT` và chờ. Nếu cùng hướng, bot xét theo thứ tự vừa nêu. Mỗi nhánh vẫn cần AI duyệt và báo giá mới xác nhận. Strict và early dùng điểm giữa bid/ask để xét tín hiệu, rồi dùng ask cho LONG và bid cho SHORT để tính lệnh. Các nhánh dùng chung tệp trạng thái, đối soát vị thế và giới hạn tối đa một lệnh mỗi nến M5.
+
+Bot thử TP gần hơn theo phân vị 75% của biên độ thuận hướng trong các đoạn 15 phút từ nến M5 đã đóng. Khi TP này gần hơn mức mặc định của nhánh và giữ tỷ lệ TP/SL ròng từ 1:1, bot dùng `range15m`. Các trường hợp còn lại dùng TP mặc định, ghi `structure`. Mốc 15 phút dùng để đo biên độ. SL và TP trên BingX quyết định thời điểm thoát. `COMBINED_ORDER` ghi nhánh đã chọn, cách đặt TP, SL/TP và mã lệnh để đối chiếu lịch sử BingX.
+
+Blueprint Render bật `BINGX_LIVE_COMBINED=true` để worker đã cấu hình xác nhận LIVE dùng `combined`. Đặt biến thành `false` để worker dùng `BINGX_ENTRY_MODE` thông thường. Khi chạy bằng CLI, chọn `--entry-mode combined` với `--ai` và các xác nhận áp dụng cho chế độ tương ứng.
+
 ## 1. Chạy mô phỏng
 
 Chạy các lệnh từ thư mục `js-bot` chứa `package.json`.
@@ -143,7 +151,7 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
 | `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
 | `BINGX_ENTRY_MODE` | Tùy chọn cho VST và live. Chọn `early` để vào sớm M5 hoặc `scalp` để dùng OpenAI duyệt trước và kích hoạt M1. Mặc định `strict` |
-| `BINGX_SCALP_AI_DIRECTION` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để OpenAI chọn LONG, SHORT hoặc WAIT trước bước tìm điểm vào |
+| `BINGX_SCALP_AI_DIRECTION` | Tùy chọn. Đặt `true` trong `scalp` hoặc `combined` để OpenAI chọn LONG, SHORT hoặc WAIT cho nhánh scalp |
 | `BINGX_MOMENTUM_SHADOW` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để ghi điểm breakout khi worker quét điểm vào |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |

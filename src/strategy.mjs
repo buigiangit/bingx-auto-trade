@@ -7,7 +7,7 @@ export const H4_MS = 4 * H1_MS;
 export const MIN_H4_CANDLES = 200;
 export const MIN_H1_CANDLES = 50;
 export const MIN_M15_CANDLES = 21;
-export const ENTRY_MODES = Object.freeze(['strict', 'early', 'scalp']);
+export const ENTRY_MODES = Object.freeze(['strict', 'early', 'scalp', 'combined']);
 const MIN_M5_CANDLES = 50;
 
 const ATR_PERIOD = 14;

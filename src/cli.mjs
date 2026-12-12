@@ -21,14 +21,14 @@ const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   check  --mode vst|live [--symbol BTC-USDT]
   analyze [--symbol BTC-USDT] [--mode vst|live] [--reward-risk 1.5]
   vst    --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
-         [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
+         [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp|combined]
   vst-test --confirm-vst-test-order --notional USDT [--side long|short] [--symbol BTC-USDT] [--state PATH]
   live   --confirm-live-orders --notional USDT [--ai] [--symbol BTC-USDT] [--state PATH]
-         [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp]
+         [--once] [--reward-risk 1.5] [--poll-seconds 10] [--entry-mode strict|early|scalp|combined]
 
 Các lệnh check, vst, vst-test và live dùng BINGX_API_KEY và BINGX_API_SECRET.
 Lệnh analyze và tùy chọn --ai dùng OPENAI_API_KEY, có thể đặt OPENAI_MODEL.
-Chế độ early và scalp cần --ai. Có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
+Chế độ early, scalp và combined cần --ai. Có thể đặt qua BINGX_ENTRY_MODE. Mặc định là strict.
 `;
 
 const STATE_OPTIONS = { symbol: { type: 'string' }, state: { type: 'string' } };
@@ -185,7 +185,7 @@ export async function run(args, {
       'poll-seconds', { min: 10, max: 60 });
     if (!Number.isInteger(pollSeconds)) throw new Error('--poll-seconds cần từ 10 đến 60 giây và là số nguyên.');
     const entryMode = command === 'paper' || vstTest ? 'strict' : values['entry-mode'] ?? (env.BINGX_ENTRY_MODE?.trim() || 'strict');
-    if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict hoặc early hoặc scalp.');
+    if (!ENTRY_MODES.includes(entryMode)) throw new Error('Dùng --entry-mode hoặc BINGX_ENTRY_MODE với giá trị strict, early, scalp hoặc combined.');
     if (entryMode !== 'strict' && !values.ai) throw new Error(`Chế độ ${entryMode} cần --ai để duyệt tín hiệu và đặt SL.`);
 
     const log = message => err(`${new Date().toISOString()} ${message}`);
@@ -201,7 +201,8 @@ export async function run(args, {
     };
     const ai = values.ai ? openAI(env) : null;
     const entryFilter = ai ? (context, { onRequest } = {}) => ai.analyzer.analyze({ ...context, signalAbort: signal, onRequest }) : undefined;
-    const useAiDirection = entryMode === 'scalp' && env.BINGX_SCALP_AI_DIRECTION?.trim() === 'true';
+    const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
+    const useAiDirection = hasScalp && env.BINGX_SCALP_AI_DIRECTION?.trim() === 'true';
     const directionFilter = useAiDirection
       ? (context, { onRequest }) => ai.analyzer.analyzeDirection({ ...context, signalAbort: signal, onRequest })
       : undefined;
@@ -225,7 +226,8 @@ export async function run(args, {
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
-        momentumLog: entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true' ? log : undefined,
+        momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
+          ? log : undefined,
       });
       telegram?.start();
       if (vstTest) {

@@ -24,7 +24,10 @@ export function workerArgs(env) {
     if (!notional) throw new Error('Điền BINGX_NOTIONAL bằng giá trị vị thế theo USDT.');
     args.push('--notional', notional);
   }
-  if (mode === 'live') args.push('--confirm-live-orders');
+  if (mode === 'live') {
+    args.push('--confirm-live-orders');
+    if (env.BINGX_LIVE_COMBINED?.trim() === 'true') args.push('--entry-mode', 'combined');
+  }
   return args;
 }
 

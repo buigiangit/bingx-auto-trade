@@ -6,7 +6,7 @@ import { BingXError } from './bingx.mjs';
 import { MomentumShadow } from './momentum-shadow.mjs';
 import { inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
 import { StateFile } from './state.mjs';
-import { ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
+import { atr, closedSegment, ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
@@ -28,6 +28,33 @@ const ESTIMATED_SLIPPAGE_BPS = 5n;
 const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
+const COMBINED_CASES = ['scalp', 'momentum', 'strict', 'early'];
+
+function midpoint({ bid, ask, timestamp }) {
+  return { price: bid + (ask - bid) / 2, timestamp };
+}
+
+function spreadOk(snapshot, quote) {
+  const candles = closedSegment(snapshot.m5, M5_MS, quote.timestamp);
+  if (candles.length < 15) return false;
+  const range = atr(candles);
+  return range > 0 && quote.ask - quote.bid <= Math.min(0.1 * range, 0.0005 * midpoint(quote).price);
+}
+
+function favorableMove(snapshot, side, time) {
+  const history = closedSegment(snapshot.m5, M5_MS, time).slice(-288);
+  const ranges = [];
+  for (let end = history.length; end >= 3; end -= 3) {
+    const group = history.slice(end - 3, end);
+    const open = group[0].open;
+    const move = side === 'LONG' ? Math.max(...group.map(bar => bar.high)) / open - 1
+      : 1 - Math.min(...group.map(bar => bar.low)) / open;
+    if (Number.isFinite(move) && move >= 0) ranges.push(move);
+  }
+  if (ranges.length < 60) return undefined;
+  ranges.sort((a, b) => a - b);
+  return ranges[Math.ceil(0.75 * ranges.length) - 1];
+}
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -145,7 +172,8 @@ function reviewFingerprint(snapshot, signal) {
   // closed history, side, setup, and M5 candle can use it on a later price update.
   const key = signal.observedAt === undefined
     ? { snapshot, signal }
-    : { snapshot, side: signal.side, candleTime: signal.candleTime, setup: signal.setup };
+    : { snapshot, side: signal.side, candleTime: signal.candleTime, setup: signal.setup,
+      momentumTime: signal.momentum?.confirmedAt };
   return hash(JSON.stringify(key));
 }
 
@@ -218,6 +246,8 @@ function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contr
   let target;
   if (scalp) {
     target = positiveUnits(signal.scalp.targetPrice, long ? 'down' : 'up');
+  } else if (signal.momentum) {
+    target = positiveUnits(signal.momentum.target, long ? 'down' : 'up');
   } else {
     const takeDistance = aiStop === null
       ? positiveUnits(signal.takeDistance, 'up')
@@ -225,7 +255,25 @@ function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contr
     target = long ? quote + takeDistance : quote - takeDistance;
   }
   if (target <= 0n) throw new Error('Giá TP ngoài phạm vi.');
-  const targetTicks = (target + rounding) / tick;
+  const targetRounding = signal.momentum ? (long ? 0n : tick - 1n) : rounding;
+  let targetTicks = (target + targetRounding) / tick;
+  let targetMethod = 'structure';
+  if (signal.takeMove > 0) {
+    const move = quote * decimalUnits(signal.takeMove, 'down') / UNIT;
+    const limit = long ? quote + move : quote - move;
+    if (limit > 0n) {
+      const nearerTicks = (limit + (long ? 0n : tick - 1n)) / tick;
+      const nearer = nearerTicks * tick;
+      const closer = long ? quote < nearer && nearerTicks < targetTicks : quote > nearer && nearerTicks > targetTicks;
+      if (closer) {
+        const estimate = estimatedPayoffAt(quote, roundedStop, nearer, long);
+        if (estimate.risk > 0n && estimate.reward >= estimate.risk) {
+          targetTicks = nearerTicks;
+          targetMethod = 'range15m';
+        }
+      }
+    }
+  }
   const low = (long ? stopTicks : targetTicks) * tick;
   const high = (long ? targetTicks : stopTicks) * tick;
   if (!(low > 0n && low < quote && quote < high)) {
@@ -249,6 +297,8 @@ function plan(symbol, referencePrice, signal, quote, notional, rewardRisk, contr
     clientId: clientId(symbol, signal.candleTime),
     side: signal.side,
     ...(scalp ? { pullbackOpenTime: signal.scalp.pullbackOpenTime } : {}),
+    ...(signal.momentum ? { momentumTime: signal.momentum.confirmedAt } : {}),
+    ...(signal.entryCase ? { entryCase: signal.entryCase, targetMethod } : {}),
     ...(signal.aiReason !== undefined ? { aiReason: signal.aiReason } : {}),
     quantity: fixedString(quantity, quantityScale),
     stop: fixedString(stopTicks, priceScale),
@@ -274,6 +324,10 @@ function validateIntent(intent, symbol) {
       || intent.clientId !== clientId(symbol, intent.candleTime)
       || (intent.pullbackOpenTime !== undefined
         && ![intent.candleTime - M5_MS, intent.candleTime - 2 * M5_MS].includes(intent.pullbackOpenTime))
+      || (intent.momentumTime !== undefined && (!Number.isSafeInteger(intent.momentumTime)
+        || intent.momentumTime <= 0 || intent.momentumTime % M5_MS || intent.momentumTime > intent.candleTime))
+      || (intent.entryCase !== undefined && !COMBINED_CASES.includes(intent.entryCase))
+      || (intent.targetMethod !== undefined && !['structure', 'range15m'].includes(intent.targetMethod))
       || (intent.aiReason !== undefined && (!intent.aiReason || intent.aiReason !== displayReason(intent.aiReason, MAX_ENTRY_REASON_CHARS)))
       || ![intent.quantity, intent.stop, intent.target].every((value) => /^\d+(?:\.\d+)?$/.test(value))) {
     throw new Error('Tệp trạng thái lệnh BingX không hợp lệ.');
@@ -302,7 +356,7 @@ export class ExchangeTrader {
   #directionFilter;
   #directionReview;
   #reviewLog;
-  #reviewed;
+  #reviews = new Map();
   #intrabar;
   #entryMode;
   #nextQuoteAt = 0;
@@ -313,14 +367,15 @@ export class ExchangeTrader {
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
     entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog }) {
+    const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
         || typeof accountIdentity !== 'string' || !accountIdentity || typeof maySubmit !== 'function'
         || (entryFilter !== undefined && typeof entryFilter !== 'function')
-        || (directionFilter !== undefined && (typeof directionFilter !== 'function' || entryMode !== 'scalp'))
+        || (directionFilter !== undefined && (typeof directionFilter !== 'function' || !hasScalp))
         || (reviewLog !== undefined && typeof reviewLog !== 'function')
         || (onFill !== undefined && typeof onFill !== 'function')
-        || (momentumLog !== undefined && (typeof momentumLog !== 'function' || entryMode !== 'scalp'))
+        || (momentumLog !== undefined && (typeof momentumLog !== 'function' || !hasScalp))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -338,9 +393,10 @@ export class ExchangeTrader {
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
     this.#onFill = onFill;
-    if (momentumLog) {
-      this.#momentumLog = momentumLog;
-      this.#momentum = new MomentumShadow({ log: momentumLog, netRatio: ({ entry, stop, target, long }) => {
+    if (momentumLog || entryMode === 'combined') {
+      this.#momentumLog = momentumLog ?? (() => {});
+      this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
+        netRatio: ({ entry, stop, target, long }) => {
         const { risk, reward } = estimatedPayoffAt(positiveUnits(entry, 'nearest'),
           positiveUnits(stop, 'nearest'), positiveUnits(target, 'nearest'), long);
         return risk > 0n ? Number(reward) / Number(risk) : null;
@@ -359,6 +415,11 @@ export class ExchangeTrader {
           throw new Error('Tệp trạng thái thuộc chế độ, hợp đồng hoặc API key khác.');
         }
         validateIntent(stored.intent, symbol);
+        if (stored.lastMomentumTime !== undefined && (!Number.isSafeInteger(stored.lastMomentumTime)
+            || stored.lastMomentumTime <= 0 || stored.lastMomentumTime % M5_MS
+            || !stored.intent || stored.lastMomentumTime > stored.intent.candleTime)) {
+          throw new Error('Tệp trạng thái breakout BingX không hợp lệ.');
+        }
         this.#state = stored;
       }
     } catch (error) {
@@ -418,7 +479,8 @@ export class ExchangeTrader {
   }
 
   #save(intent) {
-    const updated = { ...this.#state, intent };
+    const updated = { ...this.#state, intent,
+      ...(intent.momentumTime !== undefined ? { lastMomentumTime: intent.momentumTime } : {}) };
     try {
       this.#store.write(updated);
       this.#state = updated;
@@ -586,12 +648,14 @@ export class ExchangeTrader {
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
 
     const scalp = this.#entryMode === 'scalp';
+    const combined = this.#entryMode === 'combined';
+    const withBook = scalp || combined;
     let snapshot, quote;
     try {
       snapshot = await this.#client.snapshot(this.#symbol, {
-        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed), ...(scalp ? { includeM1: true } : {}),
+        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed), ...(withBook ? { includeM1: true } : {}),
       });
-      if (scalp) quote = await this.#quote(true);
+      if (withBook) quote = await this.#quote(true);
       else if (this.#intrabar) quote = await this.#entryQuote();
     } catch (error) {
       if (!(error instanceof BingXError)) throw error;
@@ -602,6 +666,7 @@ export class ExchangeTrader {
       const code = throttled ? 'MARKET_RATE_LIMIT' : 'MARKET_DATA';
       throw new Error(`[${code}] ${this.#symbol} chưa xét điểm vào. ${reason}`, { cause: error });
     }
+    if (combined) return this.#combinedCycle(snapshot, quote);
     if (scalp) {
       try { this.#momentum?.observe(snapshot, quote); } catch {
         this.#momentumLog('[MOMENTUM_ERROR] Không tính được tín hiệu quan sát từ dữ liệu hiện tại.');
@@ -619,11 +684,75 @@ export class ExchangeTrader {
       }
       return this.#scalpCycle(snapshot, quote, sideOverride);
     }
-    const { h4, h1, m15 } = snapshot;
     const assessment = this.#intrabar ? inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode) : null;
+    return this.#indicatorCycle(snapshot, assessment, this.#entryMode);
+  }
+
+  async #combinedCycle(snapshot, quote) {
+    let sideOverride;
+    let directionMessage;
+    if (this.#directionFilter) {
+      const bias = await this.#selectDirection(snapshot, quote);
+      directionMessage = bias.message;
+      if (!directionMessage && bias.fresh) quote = await this.#quote(true);
+      if (!directionMessage && (quote.timestamp < bias.candleTime || this.#client.now() >= bias.candleTime + M15_MS
+          || quote.timestamp >= bias.candleTime + M15_MS)) {
+        directionMessage = '[AI_DIRECTION_EXPIRED] Đã sang nến M15 mới trước khi xét scalp.';
+      }
+      if (!directionMessage) sideOverride = bias.direction;
+    }
+    if (!currentQuote(this.#client.now(), quote.timestamp)) quote = await this.#quote(true);
+    const momentum = this.#momentum.observe(snapshot, quote);
+    if (!spreadOk(snapshot, quote)) return '[COMBINED_SPREAD] Spread đang rộng hoặc thiếu nến M5 để tính ATR.';
+
+    const scalp = directionMessage ? null : inspectScalp(snapshot, quote, sideOverride);
+    const current = midpoint(quote);
+    const strict = inspectM5(snapshot, current, this.#rewardRisk, 'strict');
+    const early = inspectM5(snapshot, current, this.#rewardRisk, 'early');
+    const previous = this.#state.intent;
+    const ready = [];
+    if (scalp?.triggered) {
+      ready.push({ name: 'scalp', signal: scalp.signal, run: () => this.#scalpCycle(snapshot, quote, sideOverride) });
+    }
+    if (momentum && momentum.confirmedAt > (this.#state.lastMomentumTime ?? 0)) {
+      const signal = {
+        side: momentum.side, candleTime: quote.timestamp - quote.timestamp % M5_MS,
+        observedAt: quote.timestamp, referencePrice: momentum.entry,
+        stopDistance: Math.abs(momentum.entry - momentum.stop), momentum,
+      };
+      ready.push({ name: 'momentum', signal, run: () => this.#indicatorCycle(snapshot, { signal }, 'momentum') });
+    }
+    for (const [name, assessment] of [['strict', strict], ['early', early]]) {
+      if (assessment.signal) {
+        ready.push({ name, signal: assessment.signal, run: () => this.#indicatorCycle(snapshot, assessment, name) });
+      }
+    }
+    const candidates = ready.filter(({ signal }) => (!previous || signal.candleTime > previous.candleTime)
+      && currentSignal(this.#client.now(), signal));
+    if (new Set(candidates.map(({ signal }) => signal.side)).size > 1) {
+      return `[COMBINED_CONFLICT] Tín hiệu ngược hướng. ${candidates.map(({ name, signal }) => `${name} ${signal.side}`).join(' · ')}`;
+    }
+    const decisions = [];
+    for (const { name, run } of candidates) {
+      const result = await run();
+      if (this.#state.intent !== previous) return `[COMBINED_${name.toUpperCase()}] ${result}`;
+      decisions.push(`${name} ${result}`);
+    }
+    const scalpWait = scalp && !scalp.triggered ? await this.#scalpCycle(snapshot, quote, sideOverride) : null;
+    if (scalp?.signal && scalpWait) decisions.push(`scalp ${scalpWait}`);
+    return decisions.length ? `[COMBINED_WAIT] ${decisions.join(' · ')}`
+      : `[COMBINED_SCAN] scalp ${directionMessage ?? scalp?.code ?? 'WAIT'} · momentum ${momentum ? 'READY' : 'WAIT'} · strict ${strict.code ?? 'READY'} · early ${early.code ?? 'READY'}`;
+  }
+
+  async #indicatorCycle(snapshot, assessment, entryMode) {
+    const previous = this.#state.intent;
+    const { h4, h1, m15 } = snapshot;
     if (assessment?.reason) return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
-    const signal = assessment ? assessment.signal : evaluate(h4, h1, m15, this.#rewardRisk);
+    let signal = assessment ? assessment.signal : evaluate(h4, h1, m15, this.#rewardRisk);
     if (!signal) return `${this.#symbol} chưa có tín hiệu ${this.#mode}.`;
+    if (this.#entryMode === 'combined') {
+      signal = { ...signal, entryCase: entryMode, takeMove: favorableMove(snapshot, signal.side, signal.observedAt) };
+    }
     if (previous && signal.candleTime <= previous.candleTime) {
       return `${this.#symbol} đã xử lý tín hiệu của nến này.`;
     }
@@ -631,23 +760,24 @@ export class ExchangeTrader {
 
     const fingerprint = this.#entryFilter ? reviewFingerprint(snapshot, signal) : null;
     let review;
-    if (fingerprint && this.#reviewed && signal.candleTime <= this.#reviewed.candleTime) {
-      if (this.#reviewed.fingerprint !== fingerprint) {
+    const cached = this.#reviews.get(entryMode);
+    if (fingerprint && cached && signal.candleTime <= cached.candleTime) {
+      if (cached.fingerprint !== fingerprint) {
         return 'Tín hiệu đã thay đổi sau khi AI kiểm tra nến. Bỏ qua tín hiệu.';
       }
-      review = this.#reviewed;
+      review = cached;
       if (!review.approved) return review.message;
       if (!currentSignal(this.#client.now(), review.signal)) return `${this.#symbol} tín hiệu AI đã hết hạn.`;
     }
     await this.#checkFlatAccount();
     const contract = await this.#contract();
     const referencePrice = signal.referencePrice ?? m15.at(-1).close;
-    if (!this.#entryFilter) return this.#enter(signal, referencePrice, contract, snapshot);
+    if (!this.#entryFilter) return this.#enter(signal, referencePrice, contract, snapshot, entryMode);
     if (!this.#maySubmit()) return 'Đã dừng trước khi kiểm tra tín hiệu bằng AI.';
     if (!currentSignal(this.#client.now(), signal)) return `${this.#symbol} tín hiệu đã hết hạn.`;
 
     const reviewedThisCycle = !review;
-    review ??= await this.#reviewEntry(snapshot, signal, fingerprint);
+    review ??= await this.#reviewEntry(snapshot, signal, fingerprint, entryMode);
     if (!review.approved) return review.message;
     try {
       if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
@@ -656,7 +786,7 @@ export class ExchangeTrader {
       }
       if (reviewedThisCycle) await this.#checkFlatAccount();
       return `${review.message} ${await this.#enter(
-        review.signal, review.signal.referencePrice ?? referencePrice, contract, snapshot,
+        review.signal, review.signal.referencePrice ?? referencePrice, contract, snapshot, entryMode,
       )}`;
     } catch (error) {
       throw new Error(`${review.message} ${error.message}`, { cause: error });
@@ -702,15 +832,19 @@ export class ExchangeTrader {
   async #scalpCycle(snapshot, quote, sideOverride) {
     const assessment = inspectScalp(snapshot, quote, sideOverride);
     if (assessment.reason) {
-      const review = this.#reviewed;
+      const review = this.#reviews.get('scalp');
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
           && assessment.code === 'SCALP_INVALIDATED') {
-        this.#reviewed = { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` };
+        this.#reviews.set('scalp', { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` });
       }
       return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
     }
 
-    const { signal, triggered } = assessment;
+    const { triggered } = assessment;
+    let { signal } = assessment;
+    if (this.#entryMode === 'combined') {
+      signal = { ...signal, entryCase: 'scalp', takeMove: favorableMove(snapshot, signal.side, signal.observedAt) };
+    }
     const fingerprint = hash(JSON.stringify({ candleTime: signal.candleTime, side: signal.side, scalp: signal.scalp }));
     const previous = this.#state.intent;
     if (previous && signal.candleTime <= previous.candleTime) {
@@ -721,7 +855,8 @@ export class ExchangeTrader {
     }
     if (!this.#maySubmit() || !currentSignal(this.#client.now(), signal)) return '[SCALP_EXPIRED] Tín hiệu đã hết hạn hoặc bot đã dừng.';
 
-    let review = this.#reviewed?.candleTime === signal.candleTime ? this.#reviewed : null;
+    const cached = this.#reviews.get('scalp');
+    let review = cached?.candleTime === signal.candleTime ? cached : null;
     let contract;
     if (!review) {
       await this.#checkFlatAccount();
@@ -747,7 +882,7 @@ export class ExchangeTrader {
       if (!this.#maySubmit() || !currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
         return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
       }
-      review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint);
+      review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint, 'scalp');
     }
 
     if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
@@ -762,22 +897,20 @@ export class ExchangeTrader {
     const confirmed = inspectScalp(snapshot, fresh, sideOverride);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
       if (confirmed.code === 'SCALP_INVALIDATED') {
-        this.#reviewed = { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` };
+        this.#reviews.set('scalp', { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` });
       }
       return `[SCALP_RECHECK] ${confirmed.reason ?? 'Báo giá mới chưa xác nhận điểm kích hoạt đã duyệt.'}`;
     }
-    const executable = signal.side === 'LONG' ? fresh.askUnits : fresh.bidUnits;
-    const intent = plan(this.#symbol, signal.referencePrice, review.signal, executable, this.#notional, this.#rewardRisk, contract);
-    return this.#submit(intent, review.signal, fresh.timestamp);
+    return this.#executePlan(review.signal, signal.referencePrice, contract, fresh);
   }
 
   #writeReview(code, label, detail) {
     try { this.#reviewLog?.(`[${code}] ${label} · ${detail}`); } catch { /* Logging cannot change a review. */ }
   }
 
-  async #reviewEntry(snapshot, signal, fingerprint) {
+  async #reviewEntry(snapshot, signal, fingerprint, entryMode) {
     const candidate = { symbol: this.#symbol, snapshot, signal };
-    const label = `${this.#mode} ${this.#symbol} ${signal.side} · ${this.#entryMode} · nến ${new Date(signal.candleTime).toISOString()}`;
+    const label = `${this.#mode} ${this.#symbol} ${signal.side} · ${entryMode} · nến ${new Date(signal.candleTime).toISOString()}`;
     const started = performance.now();
     let code = 'AI_INVALID';
     let approved = false;
@@ -812,18 +945,25 @@ export class ExchangeTrader {
       const detail = error instanceof OpenAIAnalysisError ? `${displayReason(error.message)} ` : '';
       message = `Bộ lọc AI gặp lỗi. ${detail}Bỏ qua tín hiệu nến này.`;
     }
-    this.#reviewed = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
+    const review = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
+    this.#reviews.set(entryMode, review);
     const stop = approvedSignal.aiStopPrice === undefined ? '' : ` · SL ${approvedSignal.aiStopPrice}`;
     this.#writeReview(code, label, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
-    return this.#reviewed;
+    return review;
   }
 
-  async #enter(signal, referencePrice, contract, snapshot) {
+  async #enter(signal, referencePrice, contract, snapshot, entryMode) {
     // Keep the signing clock current before the final quote and submission checks.
     await this.#client.syncClock();
-    const quote = await this.#quote();
-    if (signal.observedAt !== undefined) {
-      const confirmed = inspectM5(snapshot, quote, this.#rewardRisk, this.#entryMode);
+    const useBook = this.#entryMode === 'combined';
+    const quote = await this.#quote(useBook);
+    if (useBook && !spreadOk(snapshot, quote)) return '[COMBINED_SPREAD] Spread đang rộng.';
+    if (signal.momentum) {
+      if (!this.#momentum.confirm(signal.momentum, quote)) {
+        return '[MOMENTUM_RECHECK] Báo giá mới chưa giữ được mốc breakout.';
+      }
+    } else if (signal.observedAt !== undefined) {
+      const confirmed = inspectM5(snapshot, useBook ? midpoint(quote) : quote, this.#rewardRisk, entryMode);
       const current = confirmed.signal;
       if (!current || current.side !== signal.side || current.candleTime !== signal.candleTime
           || current.setup?.kind !== signal.setup?.kind || current.setup?.level !== signal.setup?.level) {
@@ -831,7 +971,18 @@ export class ExchangeTrader {
         return `${this.#symbol} giá mới không còn xác nhận tín hiệu M5. ${detail}`;
       }
     }
-    const intent = plan(this.#symbol, referencePrice, signal, quote.units, this.#notional, this.#rewardRisk, contract);
+    return this.#executePlan(signal, referencePrice, contract, quote);
+  }
+
+  #executePlan(signal, referencePrice, contract, quote) {
+    const executable = quote.units ?? (signal.side === 'LONG' ? quote.askUnits : quote.bidUnits);
+    let intent;
+    try {
+      intent = plan(this.#symbol, referencePrice, signal, executable, this.#notional, this.#rewardRisk, contract);
+    } catch (error) {
+      if (this.#entryMode !== 'combined') throw error;
+      return `[COMBINED_PLAN_SKIP] ${error.message}`;
+    }
     return this.#submit(intent, signal, quote.timestamp);
   }
 
@@ -855,6 +1006,10 @@ export class ExchangeTrader {
 
     let submissionError;
     try {
+      if (intent.entryCase) {
+        this.#writeReview('COMBINED_ORDER', `${this.#mode} ${this.#symbol} ${intent.side}`,
+          `${intent.entryCase} · TP ${intent.targetMethod} · SL ${intent.stop} · TP ${intent.target} · ${intent.clientId}`);
+      }
       await this.#client.signedPost(ORDER, orderParams(intent, this.#symbol));
     } catch (error) {
       submissionError = error;

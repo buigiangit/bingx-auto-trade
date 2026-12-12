@@ -133,9 +133,10 @@ test('AI mode requires an OpenAI key before using the exchange', async () => {
 test('early entry accepts its environment flag, requires AI, and allows a strict override', async () => {
   const args = ['vst', '--notional', '10'];
   for (const [options, BINGX_ENTRY_MODE, expected] of [
-    [[], 'invalid', /strict hoặc early/],
+    [[], 'invalid', /strict, early, scalp hoặc combined/],
     [[], 'early', /early cần --ai/],
     [[], 'scalp', /scalp cần --ai/],
+    [[], 'combined', /combined cần --ai/],
     [['--entry-mode', 'early', '--ai'], 'strict', /OPENAI_API_KEY/],
     [['--entry-mode', 'strict'], 'early', /BINGX_API_KEY/],
   ]) {
