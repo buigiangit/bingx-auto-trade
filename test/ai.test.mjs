@@ -102,8 +102,14 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
     assert.equal(sent.candidate.timeframe, 'M5');
     assert.equal(sent.candidate.referencePrice, 104);
     assert.equal(sent.candidate.furthestStopPrice, 100);
-    assert.deepEqual(sent.candidate.setup, { kind: 'pullback', level: 98, h4: 'LONG', h1: 'NEUTRAL' });
-    assert.match(body.instructions, /Một khung có thể là NEUTRAL/);
+    if (input.snapshot.skipH4) {
+      assert.deepEqual(sent.candidate.setup, { kind: 'pullback', level: 98, h1: 'LONG' });
+      assert.equal(Object.hasOwn(sent.candles, 'h4'), false);
+      assert.doesNotMatch(body.instructions, /H4/i);
+    } else {
+      assert.deepEqual(sent.candidate.setup, { kind: 'pullback', level: 98, h4: 'LONG', h1: 'NEUTRAL' });
+      assert.match(body.instructions, /Một khung có thể là NEUTRAL/);
+    }
     assert.equal(sent.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
     assert.ok(body.text.format.schema.required.includes('stopLossPrice'));
     assert.doesNotMatch(request.body, new RegExp(OMIT));
@@ -117,6 +123,13 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
   input.snapshot.m5.push({ ...input.snapshot.m5.at(-1), openTime: DECISION_TIME });
   await assert.rejects(analyzer.analyze(input), /Tín hiệu M5/);
   assert.equal(requests, 2);
+  input.snapshot.m5.pop();
+  input.snapshot.skipH4 = true;
+  delete input.snapshot.h4;
+  delete input.signal.setup.h4;
+  input.signal.setup.h1 = 'LONG';
+  result = { ...result, stopLossPrice: 102.5 };
+  assert.deepEqual(await analyzer.analyze(input), result);
 });
 
 test('scalp sends only the approved stop choices, bid/ask and computed indicators for M1 preapproval', async () => {
@@ -137,7 +150,13 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
     assert.match(body.instructions, /H1 xác định hướng/);
     assert.doesNotMatch(body.input, new RegExp(OMIT));
     assert.equal(input.candidate.timeframe, 'M1');
-    assert.equal(input.candidate.h4, 'SHORT');
+    if (context.snapshot.skipH4) {
+      assert.equal(Object.hasOwn(input.candidate, 'h4'), false);
+      assert.equal(Object.hasOwn(input.candles, 'h4'), false);
+      assert.doesNotMatch(body.instructions, /H4/i);
+    } else {
+      assert.equal(input.candidate.h4, 'SHORT');
+    }
     assert.equal(input.candidate.pullbackOpenTime, DECISION_TIME - 2 * M5_MS);
     assert.deepEqual(input.candidate.stopChoices, [99]);
     assert.equal(input.candidate.indicators.rsi14, 51);
@@ -148,6 +167,10 @@ test('scalp sends only the approved stop choices, bid/ask and computed indicator
       decision: 'approve', reason: 'H1 giữ được vùng hồi.', stopLossPrice: chosenStop,
     }) }]));
   } });
+  assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
+  context.snapshot.skipH4 = true;
+  delete context.snapshot.h4;
+  delete context.signal.scalp.h4;
   assert.equal((await analyzer.analyze(context)).stopLossPrice, 99);
   context.signal.scalp.h1 = 'SHORT';
   await assert.rejects(analyzer.analyze(context), /Dữ liệu chờ vào lệnh scalp/);
@@ -178,6 +201,11 @@ test('AI direction reviews closed candles with a separate LONG/SHORT/WAIT schema
     assert.equal(input.candles.m5.at(-1)[0], DECISION_TIME - M5_MS);
     assert.equal(input.candles.m15.at(-1)[0], DECISION_TIME - M15_MS);
     assert.equal(input.indicators.h1Trend, 'LONG');
+    if (snapshot.skipH4) {
+      assert.equal(Object.hasOwn(input.candles, 'h4'), false);
+      assert.equal(Object.hasOwn(input.indicators, 'h4Trend'), false);
+      assert.doesNotMatch(body.instructions, /H4/i);
+    }
     assert.equal(input.indicators.relativeVolumeM5, 1);
     assert.doesNotMatch(body.input, new RegExp(OMIT));
     return Response.json(message([{ type: 'output_text', text: JSON.stringify({ direction, reason: 'Cấu trúc M15 đổi hướng.' }) }]));
@@ -190,6 +218,10 @@ test('AI direction reviews closed candles with a separate LONG/SHORT/WAIT schema
   await assert.rejects(analyzer.analyzeDirection(context), /hướng scalp sai định dạng/);
   await assert.rejects(analyzer.analyzeDirection({ ...context, snapshot: { ...snapshot, m15: [] } }), /Thiếu lịch sử M15/);
   assert.equal(starts, 3);
+  snapshot.skipH4 = true;
+  delete snapshot.h4;
+  direction = 'LONG';
+  assert.equal((await analyzer.analyzeDirection(context)).direction, 'LONG');
 });
 
 test('rejects incomplete, refused, malformed and out-of-schema answers', async () => {

@@ -40,20 +40,29 @@ const DIRECTION_FORMAT = {
     required: ['direction', 'reason'],
   },
 };
-const DIRECTION_INSTRUCTIONS = [
+const directionInstructions = skipH4 => [
   'Chọn thiên hướng LONG, SHORT hoặc WAIT cho scalp hợp đồng BingX trong 15 phút tiếp theo.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
-  'Dùng H4 và H1 làm bối cảnh, cấu trúc giá M15 để nhận biết hướng có lợi và RSI, ATR, khối lượng tương đối M5 để đánh giá đà.',
+  skipH4
+    ? 'Dùng H1 làm khung xu hướng cao nhất, cấu trúc M15 để chọn hướng và RSI, ATR, khối lượng tương đối M5 để đánh giá đà.'
+    : 'Dùng H4 và H1 làm bối cảnh, cấu trúc giá M15 để nhận biết hướng có lợi và RSI, ATR, khối lượng tương đối M5 để đánh giá đà.',
   'Chọn WAIT khi các khung mâu thuẫn rõ, thị trường đi ngang hoặc vùng cản khiến thiên hướng thiếu cơ sở. Khối lượng lớn riêng lẻ không đủ để chọn hướng.',
   'Nếu chọn hướng khác H1, nêu rõ cấu trúc M15 nào xác nhận. Dùng chỉ báo đã tính trong dữ liệu, tránh suy diễn từ dữ liệu ngoài yêu cầu.',
   'Chỉ trả hướng và lý do cụ thể bằng tiếng Việt, tối đa 300 ký tự. Bước khác sẽ kiểm tra điểm vào và SL/TP.',
 ].join(' ');
-const INSTRUCTIONS = [
+const entryInstructions = skipH4 => [
   'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên dữ liệu được cung cấp.',
   'Các nến đã đóng được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
-  'Nếu có candidate, nó đã qua bộ lọc EMA50/200 trên H4 và EMA20/50 trên H1. Đoạn nến rút gọn chỉ dùng để rà soát hành vi giá gần đây. Không tính lại các EMA dài kỳ từ đoạn này.',
-  'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Nếu candidate không có setup, yêu cầu diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu.',
-  'Nếu candidate có setup, h4 và h1 cho biết hướng do bộ lọc xác định. Một khung có thể là NEUTRAL nếu khung còn lại cùng chiều tín hiệu. Kiểm tra diễn biến giá quanh mức setup.level trên M15 và M5. Với pullback, đánh giá giá bật lại quanh vùng hỗ trợ hoặc kháng cự. Với breakout, đánh giá chất lượng phá vùng và nguy cơ phá vỡ giả.',
+  skipH4
+    ? 'H1 là khung xu hướng cao nhất. Dùng nến H1, M15 và M5 được cung cấp để rà soát tín hiệu. Không tính lại EMA dài kỳ từ đoạn nến rút gọn.'
+    : 'Nếu có candidate, nó đã qua bộ lọc EMA50/200 trên H4 và EMA20/50 trên H1. Đoạn nến rút gọn chỉ dùng để rà soát hành vi giá gần đây. Không tính lại các EMA dài kỳ từ đoạn này.',
+  skipH4
+    ? 'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Với tín hiệu không có setup hoặc momentum, kiểm tra H1 ủng hộ chiều tín hiệu.'
+    : 'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Nếu candidate không có setup, yêu cầu diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu.',
+  skipH4
+    ? 'Nếu candidate có setup, h1 cho biết hướng đã xác nhận.'
+    : 'Nếu candidate có setup, h4 và h1 cho biết hướng do bộ lọc xác định. Một khung có thể là NEUTRAL nếu khung còn lại cùng chiều tín hiệu.',
+  'Khi có setup, kiểm tra diễn biến giá quanh mức setup.level trên M15 và M5. Với pullback, đánh giá giá bật lại quanh vùng hỗ trợ hoặc kháng cự. Với breakout, đánh giá chất lượng phá vùng và nguy cơ phá vỡ giả.',
   'Nếu candidate có timeframe M5, dùng M5 đã đóng và báo giá referencePrice lúc observedAt để rà soát điểm vào. Nếu không có setup, dùng M15 đã đóng để lọc hướng và M5 để rà soát nhịp hồi. ReferencePrice là báo giá trong nến M5 đang chạy.',
   'Nếu candidate không có timeframe M5, dùng M15 đã đóng để rà soát nhịp hồi.',
   'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
@@ -68,10 +77,12 @@ const M5_STOP_INSTRUCTIONS = [
   'Ưu tiên điểm mà nếu giá chạm thì giả thuyết vào lệnh mất hiệu lực. Nếu thiếu điểm phù hợp, chọn skip và đặt stopLossPrice là null.',
   'Bot tự tính TP. Nếu candidate có momentum, hãy đánh giá lần retest, mốc breakout và mức TP kỹ thuật dự kiến.',
 ].join(' ');
-const SCALP_INSTRUCTIONS = [
+const scalpInstructions = skipH4 => [
   'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
-  'Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Xem H4 và H1 là bối cảnh và tự kiểm tra cấu trúc M15 trước khi duyệt. Nếu không có directionSource, H1 xác định hướng và H4 là bối cảnh.',
+  skipH4
+    ? 'Dùng H1 làm khung xu hướng cao nhất và kiểm tra cấu trúc M15 trước khi duyệt. Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Nếu không, H1 xác định hướng.'
+    : 'Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Xem H4 và H1 là bối cảnh và tự kiểm tra cấu trúc M15 trước khi duyệt. Nếu không có directionSource, H1 xác định hướng và H4 là bối cảnh.',
   'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 của nến chạm vùng so với trung vị 20 nến trước đó.',
   'pullbackOpenTime chỉ nến M5 chạm vùng M15. Nếu có nến M5 mới hơn, kiểm tra giá vẫn giữ được cấu trúc của nhịp hồi đó.',
   'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
@@ -113,7 +124,7 @@ function scalpInput(symbol, snapshot, signal, latest) {
   const features = { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 };
   const { bid, ask } = book ?? {};
   const trends = ['LONG', 'SHORT', 'NEUTRAL'];
-  if (!['LONG', 'SHORT'].includes(side) || !trends.includes(h1) || !trends.includes(h4)
+  if (!['LONG', 'SHORT'].includes(side) || !trends.includes(h1) || (!snapshot.skipH4 && !trends.includes(h4))
       || (directionSource === undefined ? side !== h1 : directionSource !== 'AI')
       || !Number.isSafeInteger(observedAt) || observedAt < latest + M15_MS || candleTime !== observedAt - observedAt % M5_MS
       || snapshot.m1?.at(-1)?.openTime !== candleTime - M1_MS || snapshot.m5?.at(-1)?.openTime !== candleTime - M5_MS
@@ -128,13 +139,14 @@ function scalpInput(symbol, snapshot, signal, latest) {
   return {
     symbol,
     candles: {
-      h4: candleRows(snapshot.h4, 12, H4_MS, observedAt),
+      ...(snapshot.skipH4 ? {} : { h4: candleRows(snapshot.h4, 12, H4_MS, observedAt) }),
       h1: candleRows(snapshot.h1, 18, H1_MS, observedAt),
       m15: candleRows(snapshot.m15, 24, M15_MS, observedAt),
       m5: candleRows(snapshot.m5, 18, M5_MS, observedAt),
       m1: candleRows(snapshot.m1, 10, M1_MS, candleTime),
     },
-    candidate: { timeframe: 'M1', side, observedAt, h4, h1, directionSource, level, pullbackOpenTime, triggerPrice, barrier, targetPrice,
+    candidate: { timeframe: 'M1', side, observedAt, ...(snapshot.skipH4 ? {} : { h4 }), h1,
+      directionSource, level, pullbackOpenTime, triggerPrice, barrier, targetPrice,
       triggered: side === 'LONG' ? bid >= triggerPrice : ask <= triggerPrice,
       stopChoices: allowedStops, indicators: features, book: { bid, ask } },
   };
@@ -176,12 +188,12 @@ function marketInput(symbol, snapshot, signal) {
       Object.assign(candidate, { timeframe: 'M5', observedAt, referencePrice, furthestStopPrice });
       if (signal.setup !== undefined) {
         const { kind, level, h4, h1 } = signal.setup ?? {};
-        const directions = [h4, h1];
+        const directions = snapshot.skipH4 ? [h1] : [h4, h1];
         if (!['pullback', 'breakout'].includes(kind) || !Number.isFinite(level) || level <= 0
             || !directions.includes(side) || !directions.every(direction => direction === side || direction === 'NEUTRAL')) {
           throw new OpenAIAnalysisError('Điểm vào sớm gửi phân tích AI không hợp lệ.');
         }
-        candidate.setup = { kind, level, h4, h1 };
+        candidate.setup = { kind, level, ...(snapshot.skipH4 ? {} : { h4 }), h1 };
       }
       if (signal.momentum !== undefined) {
         const { boundary, target, score, confirmedAt } = signal.momentum;
@@ -200,7 +212,7 @@ function marketInput(symbol, snapshot, signal) {
   return {
     symbol,
     candles: {
-      h4: candleRows(snapshot.h4, 12, H4_MS, decisionTime),
+      ...(snapshot.skipH4 ? {} : { h4: candleRows(snapshot.h4, 12, H4_MS, decisionTime) }),
       h1: candleRows(snapshot.h1, 18, H1_MS, decisionTime),
       m15: candleRows(snapshot.m15, 24, M15_MS, decisionTime),
       ...(m5 ? { m5 } : {}),
@@ -215,7 +227,7 @@ function directionInput(symbol, snapshot, candleTime) {
     throw new OpenAIAnalysisError('Mã hợp đồng hoặc mốc M15 gửi chọn hướng không hợp lệ.');
   }
   const frames = [
-    ['h4', H4_MS, MIN_H4_CANDLES, 12], ['h1', H1_MS, MIN_H1_CANDLES, 18],
+    ...(snapshot?.skipH4 ? [] : [['h4', H4_MS, MIN_H4_CANDLES, 12]]), ['h1', H1_MS, MIN_H1_CANDLES, 18],
     ['m15', M15_MS, MIN_M15_CANDLES, 24], ['m5', M5_MS, 35, 24],
   ];
   const histories = {};
@@ -230,8 +242,8 @@ function directionInput(symbol, snapshot, candleTime) {
   const volume = relativeVolume(m5);
   if (volume.reason) throw new OpenAIAnalysisError(volume.reason);
   return { symbol, candleTime, candles, indicators: {
-    h4Trend: trend(h4, 50, 200) ?? 'NEUTRAL', h1Trend: trend(h1, 20, 50) ?? 'NEUTRAL',
-    ema50H4: ema(h4, 50), ema200H4: ema(h4, 200), ema20H1: ema(h1, 20), ema50H1: ema(h1, 50),
+    ...(h4 ? { h4Trend: trend(h4, 50, 200) ?? 'NEUTRAL', ema50H4: ema(h4, 50), ema200H4: ema(h4, 200) } : {}),
+    h1Trend: trend(h1, 20, 50) ?? 'NEUTRAL', ema20H1: ema(h1, 20), ema50H1: ema(h1, 50),
     ...rsi(m5), atr14M5: atr(m5), relativeVolumeM5: volume.ratio,
   } };
 }
@@ -337,8 +349,9 @@ export class OpenAIAnalyzer {
     const scalp = input.candidate?.timeframe === 'M1';
     const m5 = input.candidate?.timeframe === 'M5';
     const withStop = scalp || m5;
+    const instructions = scalp ? scalpInstructions(snapshot.skipH4) : entryInstructions(snapshot.skipH4);
     const decision = await this.#request({
-      input, instructions: scalp ? SCALP_INSTRUCTIONS : m5 ? `${INSTRUCTIONS} ${M5_STOP_INSTRUCTIONS}` : INSTRUCTIONS,
+      input, instructions: m5 ? `${instructions} ${M5_STOP_INSTRUCTIONS}` : instructions,
       format: withStop ? M5_FORMAT : FORMAT, timeoutMs: scalp ? 12_000 : TIMEOUT_MS, signalAbort, onRequest,
       read: response => readDecision(response, withStop),
     });
@@ -346,13 +359,13 @@ export class OpenAIAnalyzer {
       throw new OpenAIAnalysisError('OpenAI chọn điểm SL ngoài danh sách được phép.');
     }
     if (input.candidate === null && decision.decision === 'approve') {
-      return { decision: 'skip', reason: 'Chiến lược H4/H1/M15 chưa phát hiện tín hiệu.' };
+      return { decision: 'skip', reason: `Chiến lược ${snapshot.skipH4 ? 'H1/M15' : 'H4/H1/M15'} chưa phát hiện tín hiệu.` };
     }
     return decision;
   }
 
   async analyzeDirection({ symbol, snapshot, candleTime, signalAbort, onRequest } = {}) {
-    return this.#request({ input: directionInput(symbol, snapshot, candleTime), instructions: DIRECTION_INSTRUCTIONS,
+    return this.#request({ input: directionInput(symbol, snapshot, candleTime), instructions: directionInstructions(snapshot.skipH4),
       format: DIRECTION_FORMAT, timeoutMs: 12_000, signalAbort, onRequest, read: readDirection });
   }
 

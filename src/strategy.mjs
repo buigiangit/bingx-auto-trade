@@ -188,7 +188,7 @@ function earlySetup(side, m15History, previous, price, fast) {
   return noEntry(`M15_SETUP_${side}`, `Chờ ${side}. M5 cần hồi tại vùng ${displayPrice(pullbackLevel)} hoặc phá vùng ${displayPrice(breakoutLevel)} trên M15.`);
 }
 
-export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk = 1.5, entryMode = 'strict') {
+export function inspectM5({ h4, h1, m15, m5, skipH4 = false }, { price, timestamp }, rewardRisk = 1.5, entryMode = 'strict') {
   if (!Number.isFinite(rewardRisk) || rewardRisk <= 0) {
     throw new RangeError('rewardRisk must be positive and finite');
   }
@@ -196,12 +196,12 @@ export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk 
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(price) || price <= 0) {
     return noEntry('QUOTE_INVALID', 'Báo giá hoặc thời gian báo giá M5 không hợp lệ.');
   }
-  const h4History = closedSegment(h4, H4_MS, timestamp);
+  const h4History = skipH4 ? [] : closedSegment(h4 ?? [], H4_MS, timestamp);
   const h1History = closedSegment(h1, H1_MS, timestamp);
   const m15History = closedSegment(m15, M15_MS, timestamp);
   const m5History = closedSegment(m5, M5_MS, timestamp);
   const frames = [
-    ['H4', h4History, MIN_H4_CANDLES], ['H1', h1History, MIN_H1_CANDLES],
+    ...(skipH4 ? [] : [['H4', h4History, MIN_H4_CANDLES]]), ['H1', h1History, MIN_H1_CANDLES],
     ['M15', m15History, MIN_M15_CANDLES], ['M5', m5History, MIN_M5_CANDLES],
   ];
   const missing = frames.find(([, history, minimum]) => history.length < minimum);
@@ -214,9 +214,10 @@ export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk 
   }
 
   const early = entryMode === 'early';
-  const h4Side = trend(h4History, 50, 200);
-  if (!early && !h4Side) return noEntry('H4_TREND', 'H4 chưa xác định được hướng LONG hoặc SHORT theo EMA50 và EMA200.');
+  const h4Side = skipH4 ? null : trend(h4History, 50, 200);
+  if (!skipH4 && !early && !h4Side) return noEntry('H4_TREND', 'H4 chưa xác định được hướng LONG hoặc SHORT theo EMA50 và EMA200.');
   const h1Side = trend(h1History, 20, 50);
+  if (skipH4 && !h1Side) return noEntry('H1_TREND', 'H1 chưa xác định được hướng LONG hoặc SHORT theo EMA20 và EMA50.');
   if (!early && !h1Side) return noEntry('H1_TREND', `H4 hướng ${h4Side}, nhưng H1 chưa xác nhận theo EMA20 và EMA50.`);
   if (h4Side && h1Side && h4Side !== h1Side) {
     return noEntry('H1_DIRECTION', `H4 hướng ${h4Side}, H1 hướng ${h1Side}. Bot chờ hết xung đột.`);
@@ -244,7 +245,7 @@ export function inspectM5({ h4, h1, m15, m5 }, { price, timestamp }, rewardRisk 
   if (early) {
     const result = earlySetup(side, m15History, previous, price, fast);
     if (!result.setup) return result;
-    setup = { ...result.setup, h4: h4Side ?? 'NEUTRAL', h1: h1Side ?? 'NEUTRAL' };
+    setup = { ...result.setup, ...(skipH4 ? {} : { h4: h4Side ?? 'NEUTRAL' }), h1: h1Side ?? 'NEUTRAL' };
   } else {
     if (!(long ? previous.close <= fast : previous.close >= fast)) {
       const pullbackSide = long ? 'tại hoặc dưới' : 'tại hoặc trên';

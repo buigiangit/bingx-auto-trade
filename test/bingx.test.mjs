@@ -102,16 +102,22 @@ test('scalp snapshots anchor M1 to the M5 boundary and preserve candle volume', 
   const boundary = 1_796_472_000_000;
   const serverTime = boundary + 125_000;
   const widths = { '4h': 14_400_000, '1h': 3_600_000, '15m': 900_000, '5m': 300_000, '1m': 60_000 };
+  const intervals = [];
   const client = new BingXClient({ fetchImpl: async url => {
     if (url.endsWith('/server/time')) return Response.json({ code: 0, data: { serverTime } });
-    const width = widths[new URL(url).searchParams.get('interval')];
+    const interval = new URL(url).searchParams.get('interval');
+    intervals.push(interval);
+    const width = widths[interval];
     const forming = Math.floor(serverTime / width) * width;
     const data = Array.from({ length: 5 }, (_, index) => ({
       time: forming - index * width, open: '10', high: '12', low: '9', close: '11', volume: '13.5',
     }));
     return Response.json({ code: 0, data });
   } });
-  const snapshot = await client.snapshot('BTC-USDT', { includeM5: true, includeM1: true });
+  const snapshot = await client.snapshot('BTC-USDT', { includeH4: false, includeM5: true, includeM1: true });
+  assert.deepEqual(intervals, ['1h', '15m', '5m', '1m']);
+  assert.equal(snapshot.skipH4, true);
+  assert.equal(Object.hasOwn(snapshot, 'h4'), false);
   assert.equal(snapshot.m1.at(-1).openTime, boundary - widths['1m']);
   assert.equal(snapshot.m5.at(-1).openTime, boundary - widths['5m']);
   assert.equal(snapshot.m5.at(-1).volume, 13.5);

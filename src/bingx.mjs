@@ -172,7 +172,7 @@ export class BingXClient {
     return this.#clock.serverTime + Math.floor(performance.now() - this.#clock.midpoint);
   }
 
-  async snapshot(symbol, { includeM5 = false, includeM1 = false, reuseClock = false } = {}) {
+  async snapshot(symbol, { includeH4 = true, includeM5 = false, includeM1 = false, reuseClock = false } = {}) {
     if (typeof symbol !== 'string' || !/^[A-Z0-9]+-USDT$/.test(symbol)) {
       throw new BingXError('Cặp BingX phải có dạng BTC-USDT.');
     }
@@ -180,16 +180,16 @@ export class BingXClient {
       await this.syncClock();
     }
     const cutoff = (reuseClock ? this.now() : this.#clock.serverTime) - PUBLICATION_GRACE_MS;
-    const h4 = await this.#candles('4h', symbol, cutoff);
+    const context = includeH4 ? { h4: await this.#candles('4h', symbol, cutoff) } : { skipH4: true };
     const h1 = await this.#candles('1h', symbol, cutoff);
     const m15 = await this.#candles('15m', symbol, cutoff);
-    if (!includeM5 && !includeM1) return { h4, h1, m15 };
+    if (!includeM5 && !includeM1) return { ...context, h1, m15 };
     const m5 = await this.#candles('5m', symbol, cutoff);
-    if (!includeM1) return { h4, h1, m15, m5 };
+    if (!includeM1) return { ...context, h1, m15, m5 };
     // Anchor M1 to the current M5 boundary so the approved trigger stays fixed.
     const m5Boundary = cutoff - cutoff % M5_MS;
     const m1 = await this.#candles('1m', symbol, m5Boundary);
-    return { h4, h1, m15, m5, m1 };
+    return { ...context, h1, m15, m5, m1 };
   }
 
   #candles(interval, symbol, cutoff) {
