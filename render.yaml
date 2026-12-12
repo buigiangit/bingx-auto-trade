@@ -25,3 +25,5 @@ services:
         sync: false
       - key: BINGX_CONFIRM_LIVE_ORDERS
         sync: false
+      - key: BINGX_LIVE_COMBINED
+        value: "true"

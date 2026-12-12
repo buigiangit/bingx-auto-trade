@@ -66,7 +66,7 @@ const M5_STOP_INSTRUCTIONS = [
   'Với LONG, stopLossPrice phải nhỏ hơn referencePrice và không thấp hơn furthestStopPrice.',
   'Với SHORT, stopLossPrice phải lớn hơn referencePrice và không cao hơn furthestStopPrice.',
   'Ưu tiên điểm mà nếu giá chạm thì giả thuyết vào lệnh mất hiệu lực. Nếu thiếu điểm phù hợp, chọn skip và đặt stopLossPrice là null.',
-  'Bot tự tính TP theo tỷ lệ lợi nhuận/rủi ro từ khoảng cách tới SL đã chọn.',
+  'Bot tự tính TP. Nếu candidate có momentum, hãy đánh giá lần retest, mốc breakout và mức TP kỹ thuật dự kiến.',
 ].join(' ');
 const SCALP_INSTRUCTIONS = [
   'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
@@ -182,6 +182,16 @@ function marketInput(symbol, snapshot, signal) {
           throw new OpenAIAnalysisError('Điểm vào sớm gửi phân tích AI không hợp lệ.');
         }
         candidate.setup = { kind, level, h4, h1 };
+      }
+      if (signal.momentum !== undefined) {
+        const { boundary, target, score, confirmedAt } = signal.momentum;
+        if (![boundary, target].every(value => Number.isFinite(value) && value > 0)
+            || !Number.isInteger(score) || score < 80 || score > 100
+            || !Number.isSafeInteger(confirmedAt) || confirmedAt <= 0 || confirmedAt > observedAt
+            || signal.momentum.retested !== true) {
+          throw new OpenAIAnalysisError('Tín hiệu breakout retest gửi phân tích AI không hợp lệ.');
+        }
+        candidate.momentum = { boundary, target, score, confirmedAt };
       }
     } else if (candleTime !== latest || signal.setup !== undefined) {
       throw new OpenAIAnalysisError('Tín hiệu gửi phân tích AI không hợp lệ.');

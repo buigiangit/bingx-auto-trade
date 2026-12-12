@@ -447,6 +447,125 @@ function scalpMarket(client, direction, scenario) {
   };
 }
 
+test('combined LIVE can use the 15-minute empirical TP and preserves one order per M5', async t => {
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter({ signal }) {
+      assert.equal(signal.entryCase, 'scalp');
+      return { decision: 'approve', reason: 'Nhịp hồi giữ vùng.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, 1);
+  const market = scalpSnapshot(1);
+  const old = candles(M5_MS, Array(210).fill(1004), market.m5[0].openTime)
+    .map(bar => ({ ...bar, high: 1014.2, low: 995, volume: 100 }));
+  client.snapshot = async () => ({ ...market, m5: [...old, ...market.m5] });
+  client.book.push([3.6], [3.6], [3.6]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /COMBINED_SCALP.*đã xác nhận SL\/TP/);
+    assert.equal(state().intent.entryCase, 'scalp');
+    assert.equal(state().intent.targetMethod, 'range15m');
+    assert.ok(Number(state().intent.target) < 1016);
+
+    client.positions = [];
+    client.orders = [];
+    assert.match(await trader.cycle(), /đã đóng/);
+    await trader.cycle();
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+});
+
+test('combined LIVE reviews strict first and can fall back to a valid early setup', async t => {
+  const checked = [];
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter({ signal }) {
+      checked.push(signal.entryCase);
+      return signal.entryCase === 'strict' ? { decision: 'skip', reason: 'Chờ cấu trúc.' }
+        : { decision: 'approve', reason: 'Phá vùng rõ.', stopLossPrice: 103.1 };
+    },
+  });
+  scalpMarket(client, 1);
+  client.snapshot = async () => ({
+    ...snapshot(1),
+    m15: candles(M15_MS, [...Array(24).fill(104), 104.2]),
+    m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+  });
+  client.book.push([-894.5, 0.02], [-894.5, 0.02]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /COMBINED_EARLY.*đã xác nhận SL\/TP/);
+    assert.deepEqual(checked, ['strict', 'early']);
+    assert.equal(client.submissions.length, 1);
+    assert.equal(state().intent.entryCase, 'early');
+    assert.equal(state().intent.targetMethod, 'structure');
+  } finally {
+    trader.close();
+  }
+});
+
+test('combined LIVE waits when a ready scalp signal opposes a ready strict signal', async t => {
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    directionFilter: async () => ({ direction: 'SHORT', reason: 'Vùng M15 nghiêng xuống.' }),
+    entryFilter: () => assert.fail('One of the opposing candidates must not be sent for entry review.'),
+  });
+  scalpMarket(client, -1);
+  const prices = Array(30).fill(984);
+  prices[20] = 982;
+  prices[24] = 999;
+  prices.fill(995, 25);
+  const m5 = candles(M5_MS, Array.from({ length: 60 }, (_, i) => 997 - (58 - i) * 0.1))
+    .map(bar => ({ ...bar, volume: 100 }));
+  Object.assign(m5.at(-1), { open: 997, close: 995.9, high: 1000, low: 993, volume: 150 });
+  client.snapshot = async () => ({
+    ...scalpSnapshot(-1), ...snapshot(1), m5, m15: candles(M15_MS, prices),
+  });
+  client.book.push([3.6], [3.6]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /COMBINED_CONFLICT.*scalp SHORT.*strict LONG/);
+    assert.equal(state().intent, null);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('combined LIVE requires momentum retest and fresh confirmation before reserving one order', async t => {
+  const checked = [];
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter({ signal }) {
+      checked.push(signal.entryCase);
+      assert.equal(signal.momentum.retested, true);
+      return { decision: 'approve', reason: 'Giá lấy lại mốc sau retest.', stopLossPrice: signal.momentum.stop };
+    },
+  });
+  scalpMarket(client, 1);
+  const m5 = candles(M5_MS, Array.from({ length: 60 }, (_, i) => 998.5 + i % 2 * 0.1))
+    .map(bar => ({ ...bar, volume: 100 }));
+  Object.assign(m5.at(-1), { open: 998.6, high: 1002.05, low: 998.45, close: 1001.85, volume: 300 });
+  const m15 = Array(30).fill(999);
+  m15[20] = 1030;
+  client.snapshot = async () => ({ ...snapshot(1), h4: snapshot(-1).h4, m5, m15: candles(M15_MS, m15) });
+  client.book.push([1.2, 0.02], [0.04, 0.02], [0.34, 0.02], [0.34, 0.02]);
+  const trader = create();
+  try {
+    await trader.cycle();
+    client.time += 4_000;
+    await trader.cycle();
+    assert.equal(client.submissions.length, 0);
+    client.time += 4_000;
+    assert.match(await trader.cycle(), /COMBINED_MOMENTUM.*đã xác nhận SL\/TP/);
+    assert.deepEqual(checked, ['momentum']);
+    assert.equal(client.submissions.length, 1);
+    assert.equal(state().lastMomentumTime, CLOSE_TIME);
+    assert.equal(state().intent.entryCase, 'momentum');
+  } finally {
+    trader.close();
+  }
+});
+
 test('shadow labels LONG TP at the bid and SHORT SL at the ask', t => {
   const directory = mkdtempSync(join(tmpdir(), 'bingx-shadow-prices-'));
   t.after(() => rmSync(directory, { recursive: true }));

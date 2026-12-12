@@ -68,10 +68,12 @@ export class MomentumShadow {
   #lastQuote = 0;
   #setup;
   #notice;
+  #trade;
 
-  constructor({ log, netRatio }) {
+  constructor({ log, netRatio, trade = false }) {
     this.#log = log;
     this.#netRatio = netRatio;
+    this.#trade = trade;
   }
 
   observe(snapshot, quote) {
@@ -94,10 +96,9 @@ export class MomentumShadow {
 
     const setup = this.#setup;
     if (!setup || timestamp <= setup.confirmedAt) return;
-    const { side, direction, boundary, stop, target, volatility, score } = setup;
+    const { side, direction, boundary, volatility, score } = setup;
     const long = side === 'LONG';
     const market = long ? bid : ask;
-    const entry = long ? ask : bid;
     const offset = direction * (market - boundary);
     const label = `${side} ${score}/100 · vùng ${display(boundary)}`;
     if (timestamp >= setup.expiresAt || offset <= -INVALIDATE_ATR * volatility) {
@@ -114,17 +115,39 @@ export class MomentumShadow {
       return;
     }
     if (offset < RECLAIM_ATR * volatility) return;
+    const result = this.#assessment(setup, quote);
+    if (result.reason) return this.#announce(result.code, `${label} · ${result.reason}`);
+    if (!this.#trade) this.#setup = undefined;
+    const { entry, stop, target, net } = result;
+    const purpose = this.#trade ? 'Có thể xét duyệt.' : 'Chỉ quan sát.';
+    this.#announce('READY', `${label} · Giá tham chiếu ${display(entry)} · SL ${display(stop)} · TP ${display(target)} · R ròng ${display(net)}. ${purpose}`);
+    return result;
+  }
+
+  confirm(candidate, quote) {
+    const setup = this.#setup;
+    if (!setup?.retested || setup.confirmedAt !== candidate.confirmedAt || setup.side !== candidate.side) return false;
+    return !this.#assessment(setup, quote).reason;
+  }
+
+  #assessment(setup, { bid, ask, timestamp }) {
+    const { direction, boundary, volatility, stop, target, confirmedAt, expiresAt } = setup;
+    const long = direction === 1;
+    const entry = long ? ask : bid;
+    const market = long ? bid : ask;
+    if (timestamp <= confirmedAt || timestamp >= expiresAt || direction * (market - boundary) < RECLAIM_ATR * volatility) {
+      return { code: 'RECHECK', reason: 'Giá chưa giữ lại mốc breakout hoặc tín hiệu đã hết hạn.' };
+    }
     if (ask - bid > Math.min(0.1 * volatility, 0.0005 * ((ask + bid) / 2))) {
-      return this.#announce('SPREAD', `${label} · Spread đang rộng.`);
+      return { code: 'SPREAD', reason: 'Spread đang rộng.' };
     }
     if (direction * (entry - boundary) > MAX_CHASE_ATR * volatility) {
-      return this.#announce('LATE', `${label} · Giá đã đi quá 0,25 ATR M5.`);
+      return { code: 'LATE', reason: 'Giá đã đi quá 0,25 ATR M5.' };
     }
 
     const net = this.#netRatio({ entry, stop, target, long });
-    if (!(net >= 1)) return this.#announce('COST', `${label} · Tỷ lệ TP/SL ròng ước tính dưới 1:1.`);
-    this.#setup = undefined;
-    this.#announce('READY', `${label} · Giá tham chiếu ${display(entry)} · SL ${display(stop)} · TP ${display(target)} · R ròng ${display(net)}. Chỉ quan sát.`);
+    if (!(net >= 1)) return { code: 'COST', reason: 'Tỷ lệ TP/SL ròng ước tính dưới 1:1.' };
+    return { ...setup, entry, net };
   }
 
   #announce(code, message) {
