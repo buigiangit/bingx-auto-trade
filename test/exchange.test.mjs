@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { runShadow, ScalpShadow } from '../research/scalp-shadow.mjs';
 import { OpenAIAnalysisError } from '../src/ai.mjs';
 import { inspectScalp } from '../src/scalp.mjs';
 import { BingXError } from '../src/bingx.mjs';
@@ -445,6 +446,103 @@ function scalpMarket(client, direction, scenario) {
     return { book_ticker: { symbol: SYMBOL, bid_price: String(bid), ask_price: String(ask), time: this.time - age } };
   };
 }
+
+test('shadow labels LONG TP at the bid and SHORT SL at the ask', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bingx-shadow-prices-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  for (const [direction, label] of [[1, 'TP'], [-1, 'SL']]) {
+    const path = join(directory, `shadow-${label}.json`);
+    const shadow = new ScalpShadow({ path, symbol: SYMBOL });
+    try {
+      const timestamp = CLOSE_TIME + 15_000;
+      const entryQuote = direction === 1 ? { bid: 1003.6, ask: 1003.7 } : { bid: 996.3, ask: 996.4 };
+      const market = scalpSnapshot(direction);
+      shadow.observe({ ...entryQuote, timestamp }, market);
+      const [entry] = StateFile.read(path).records;
+      assert.equal(entry.bid, entryQuote.bid);
+      assert.equal(entry.ask, entryQuote.ask);
+      assert.equal(entry.result, undefined);
+
+      const level = direction === 1 ? entry.target : entry.stop;
+      const outside = { bid: level - 0.05, ask: level + 0.05, timestamp: timestamp + 1_000 };
+      shadow.observe(direction === 1 ? outside : { ...outside, ask: level - 0.01 });
+      assert.equal(StateFile.read(path).records[0].result, undefined);
+      shadow.observe({ bid: level, ask: level + 0.1, timestamp: timestamp + 2_000 });
+      const [closed] = StateFile.read(path).records;
+      assert.equal(closed.result.status, label);
+      assert.equal(closed.result.bid, level);
+      assert.equal(closed.result.ask, level + 0.1);
+      assert.ok(direction * closed.result.netBps > 0);
+
+      shadow.observe({ ...entryQuote, timestamp: timestamp + 3_000 }, market);
+      assert.equal(StateFile.read(path).records.length, 1);
+    } finally {
+      shadow.close();
+    }
+  }
+});
+
+test('shadow keeps timeout labels separate from missing quotes and restart gaps', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bingx-shadow-gaps-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const timestamp = CLOSE_TIME + 15_000;
+  const book = { bid: 1003.6, ask: 1003.7 };
+  for (const label of ['timeout', 'gap', 'restart']) {
+    const path = join(directory, `shadow-${label}.json`);
+    const shadow = new ScalpShadow({ path, symbol: SYMBOL, now: () => timestamp + 1_000 });
+    try {
+      shadow.observe({ ...book, timestamp }, scalpSnapshot(1));
+      if (label === 'timeout') {
+        for (let seconds = 5; seconds <= 15 * 60; seconds += 5) {
+          shadow.observe({ ...book, timestamp: timestamp + seconds * 1_000 });
+        }
+        const [row] = StateFile.read(path).records;
+        assert.equal(row.result.status, 'TIME');
+        assert.equal(row.result.time, row.deadline);
+        assert.ok(row.result.netBps < 0);
+      } else if (label === 'gap') {
+        shadow.observe({ bid: 1200, ask: 1200.1, timestamp: timestamp + 11_000 });
+        assert.equal(StateFile.read(path).records[0].result.status, 'DATA_GAP');
+        assert.equal(StateFile.read(path).records[0].result.reason, 'quote_gap');
+      }
+    } finally {
+      shadow.close();
+    }
+    if (label === 'restart') {
+      const restarted = new ScalpShadow({ path, symbol: SYMBOL, now: () => timestamp + 100_000 });
+      try {
+        restarted.observe({ ...book, timestamp: timestamp + 110_000 }, scalpSnapshot(1));
+        const [row] = StateFile.read(path).records;
+        assert.equal(row.result.status, 'DATA_GAP');
+        assert.equal(row.result.reason, 'restart');
+        assert.equal(StateFile.read(path).records.length, 1);
+      } finally {
+        restarted.close();
+      }
+    }
+  }
+});
+
+test('stopping the research worker cancels its candle refresh and closes its feed', async () => {
+  const control = new AbortController();
+  const events = [];
+  const feed = {
+    disconnects: 0,
+    start() { events.push('start'); },
+    async waitForPrice(_after, _timeout, signal) {
+      await new Promise(resolve => setImmediate(resolve));
+      control.abort();
+      signal.throwIfAborted();
+    },
+    close() { events.push('close'); },
+  };
+  await runShadow({
+    client: { async snapshot() { return scalpSnapshot(1); } }, feed, symbol: SYMBOL,
+    shadow: { invalidate(reason) { events.push(reason); } }, signal: control.signal,
+    log(tag) { events.push(tag); },
+  });
+  assert.deepEqual(events, ['start', '[SCALP_SHADOW_CANDLES]', 'close', 'worker_stop']);
+});
 
 test('AI chooses SHORT before scalp entry review even when the local H1 points LONG', async t => {
   const stages = [];
