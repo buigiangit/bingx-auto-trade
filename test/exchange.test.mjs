@@ -447,6 +447,105 @@ function scalpMarket(client, direction, scenario) {
   };
 }
 
+function probabilityFixture(tpWeight, trainedUntil = CLOSE_TIME - 60_000) {
+  return { version: 1, symbol: SYMBOL, horizonMinutes: 15, trainedUntil, samples: 120, counts: [40, 40, 40],
+    centers: [0, 0], scales: [1, 1], weights: [[tpWeight, 0, 0], [0, 0, 0], [0, 0, 0]],
+    stopGapBps: -2, timeoutBps: -20 };
+}
+
+test('probability can win the case once and reserves a single reduce-only timeout across restart', async t => {
+  const review = [];
+  const orders = [];
+  const logs = [];
+  const { create, client, state } = makeExchange(t, {
+    mode: 'live', intrabar: true, entryMode: 'combined', probabilityModel: probabilityFixture(10),
+    reviewLog: message => logs.push(message),
+    entryFilter: async ({ signal }) => {
+      review.push(signal.entryCase);
+      assert.deepEqual(signal.allowedStops, signal.scalp.stopPrices.slice(-1));
+      return { decision: 'approve', reason: 'Giá xác nhận nhịp hồi.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, 1);
+  const originalPost = client.signedPost;
+  client.signedPost = async function (path, params) {
+    if (params.reduceOnly !== 'true') {
+      await originalPost.call(this, path, params);
+      this.positions[0].positionId = '846609596284801021';
+      return;
+    }
+    assert.equal(state().intent.probabilityExitReserved, true);
+    assert.equal(params.positionSide, 'BOTH');
+    assert.equal(params.side, 'SELL');
+    assert.equal(params.type, 'MARKET');
+    assert.equal(params.quantity, state().intent.quantity);
+    assert.match(params.clientOrderId, /^exit-[a-f0-9]{32}$/);
+    orders.push(params);
+    throw new Error('timeout sau khi gửi');
+  };
+  client.book.push([3.6], [3.6]);
+  const first = create();
+  try {
+    assert.match(await first.cycle(), /COMBINED_PROBABILITY.*đã xác nhận SL\/TP/);
+    assert.deepEqual(review, ['probability']);
+    assert.equal(client.submissions.length, 1);
+    assert.ok(logs.some(log => log.includes('PROBABILITY_READY') && log.includes('P(TP)')));
+    assert.equal(state().intent.probabilityPositionId, '846609596284801021');
+    assert.equal(state().intent.probabilityExitAt, client.time - 1_000 + 15 * 60_000);
+    client.time = state().intent.probabilityExitAt - 1;
+    assert.match(await first.cycle(), /đang mở/);
+    assert.equal(orders.length, 0);
+    client.time++;
+    client.positions[0].positionId = '846609596284801022';
+    await assert.rejects(first.cycle(), /Mã vị thế hiện tại khác/);
+    assert.equal(orders.length, 0);
+    client.positions[0].positionId = '846609596284801021';
+    assert.match(await first.cycle(), /PROBABILITY_TIME_WAIT.*timeout sau khi gửi/);
+    assert.equal(orders.length, 1);
+  } finally {
+    first.close();
+  }
+  const restarted = create();
+  try {
+    assert.match(await restarted.cycle(), /PROBABILITY_TIME_WAIT/);
+    assert.equal(orders.length, 1);
+    client.positions = [];
+    await assert.rejects(restarted.cycle(), /vẫn có lệnh đang mở/);
+    client.orders = [];
+    assert.match(await restarted.cycle(), /đã đóng/);
+    assert.equal(state().intent.state, 'complete');
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    restarted.close();
+  }
+});
+
+test('combined remains able to use scalp when the probability model is stale or net EV is low', async t => {
+  for (const [model, reason] of [[probabilityFixture(-10), 'EDGE'],
+    [probabilityFixture(10, CLOSE_TIME - 15 * 86_400_000), 'MODEL_STALE']]) {
+    const logs = [];
+    const { create, client, state } = makeExchange(t, {
+      mode: 'live', intrabar: true, entryMode: 'combined', probabilityModel: model,
+      reviewLog: message => logs.push(message),
+      entryFilter: async ({ signal }) => {
+        assert.equal(signal.entryCase, 'scalp');
+        return { decision: 'approve', reason: 'Nhịp hồi đủ điều kiện.', stopLossPrice: signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, 1);
+    client.book.push([3.6], [3.6]);
+    const trader = create();
+    try {
+      assert.match(await trader.cycle(), /COMBINED_SCALP/);
+      assert.ok(logs.some(log => log.includes('PROBABILITY_SCORE') && log.endsWith(reason)));
+      assert.equal(state().intent.probabilityExitAt, undefined);
+      assert.equal(client.submissions.length, 1);
+    } finally {
+      trader.close();
+    }
+  }
+});
+
 test('combined LIVE can use the 15-minute empirical TP and preserves one order per M5', async t => {
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     async entryFilter({ signal }) {

@@ -5,6 +5,7 @@ import { OpenAIAnalysisError } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
 import { MomentumShadow } from './momentum-shadow.mjs';
 import { inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
+import { assessProbability, formatProbability, PROBABILITY_HORIZON_MS, validProbabilityModel } from './scalp-probability.mjs';
 import { StateFile } from './state.mjs';
 import { atr, closedSegment, ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
 
@@ -28,7 +29,7 @@ const ESTIMATED_SLIPPAGE_BPS = 5n;
 const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
-const COMBINED_CASES = ['scalp', 'momentum', 'strict', 'early'];
+const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early'];
 
 function midpoint({ bid, ask, timestamp }) {
   return { price: bid + (ask - bid) / 2, timestamp };
@@ -328,6 +329,14 @@ function validateIntent(intent, symbol) {
         || intent.momentumTime <= 0 || intent.momentumTime % M5_MS || intent.momentumTime > intent.candleTime))
       || (intent.entryCase !== undefined && !COMBINED_CASES.includes(intent.entryCase))
       || (intent.targetMethod !== undefined && !['structure', 'range15m'].includes(intent.targetMethod))
+      || (intent.entryCase === 'probability' ? (!Number.isSafeInteger(intent.probabilityExitAt)
+        || intent.probabilityExitAt < intent.candleTime + PROBABILITY_HORIZON_MS
+        || intent.probabilityExitAt >= intent.candleTime + M5_MS + PROBABILITY_HORIZON_MS)
+        : intent.probabilityExitAt !== undefined)
+      || (intent.probabilityExitReserved !== undefined
+        && (intent.probabilityExitReserved !== true || !intent.probabilityPositionId))
+      || (intent.probabilityPositionId !== undefined && (intent.entryCase !== 'probability'
+        || typeof intent.probabilityPositionId !== 'string' || !/^[1-9]\d*$/.test(intent.probabilityPositionId)))
       || (intent.aiReason !== undefined && (!intent.aiReason || intent.aiReason !== displayReason(intent.aiReason, MAX_ENTRY_REASON_CHARS)))
       || ![intent.quantity, intent.stop, intent.target].every((value) => /^\d+(?:\.\d+)?$/.test(value))) {
     throw new Error('Tệp trạng thái lệnh BingX không hợp lệ.');
@@ -364,9 +373,12 @@ export class ExchangeTrader {
   #onFill;
   #momentum;
   #momentumLog;
+  #probabilityModel;
+  #probabilityLogKey;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog }) {
+    entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
+    probabilityModel }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
@@ -376,6 +388,7 @@ export class ExchangeTrader {
         || (reviewLog !== undefined && typeof reviewLog !== 'function')
         || (onFill !== undefined && typeof onFill !== 'function')
         || (momentumLog !== undefined && (typeof momentumLog !== 'function' || !hasScalp))
+        || (probabilityModel !== undefined && (entryMode !== 'combined' || !validProbabilityModel(probabilityModel)))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -393,6 +406,7 @@ export class ExchangeTrader {
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
     this.#onFill = onFill;
+    this.#probabilityModel = probabilityModel;
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
@@ -508,11 +522,15 @@ export class ExchangeTrader {
     return positions.filter((position) => decimalUnits(position.positionAmt) !== 0n);
   }
 
-  async #checkFlatAccount() {
+  async #checkOneWay() {
     const { dualSidePosition } = payloadObject(await this.#client.signedGet(POSITION_MODE));
     if (dualSidePosition !== false && dualSidePosition !== 'false') {
       throw new Error('Chế độ One-way chưa được xác nhận.');
     }
+  }
+
+  async #checkFlatAccount() {
+    await this.#checkOneWay();
     if ((await this.#orders()).length) throw new Error(`${this.#symbol} đang có lệnh mở. Bot chưa gửi thêm lệnh.`);
     if ((await this.#positions()).length) throw new Error(`${this.#symbol} đang có vị thế. Bot chờ vị thế đóng.`);
   }
@@ -592,7 +610,11 @@ export class ExchangeTrader {
         });
       }
     }
-    if (reconciled.protectionConfirmed && intent.state === 'awaiting') this.#save({ ...intent, state: 'protected' });
+    if (reconciled.protectionConfirmed && (intent.state === 'awaiting'
+        || (reconciled.probabilityPositionId && !intent.probabilityPositionId))) {
+      this.#save({ ...intent, state: 'protected',
+        ...(reconciled.probabilityPositionId ? { probabilityPositionId: reconciled.probabilityPositionId } : {}) });
+    }
     return reconciled.message;
   }
 
@@ -628,9 +650,20 @@ export class ExchangeTrader {
     const stop = positiveUnits(intent.stop);
     const target = positiveUnits(intent.target);
     const protectedFill = intent.side === 'LONG' ? stop < fill && fill < target : target < fill && fill < stop;
-    if (position.positionSide !== intent.side || abs(decimalUnits(position.positionAmt)) !== executed
+    const remaining = abs(decimalUnits(position.positionAmt));
+    if (position.positionSide !== intent.side || remaining > executed
+        || (!intent.probabilityExitReserved && remaining !== executed)
         || positiveUnits(position.avgPrice) !== fill || !protectedFill) {
       throw new Error('Vị thế hoặc giá khớp không khớp với lệnh đã lưu.');
+    }
+
+    const probabilityPositionId = intent.probabilityExitAt === undefined ? undefined
+      : orderIdentity({ orderId: position.positionId });
+    if (intent.probabilityPositionId && intent.probabilityPositionId !== probabilityPositionId) {
+      throw new Error('Mã vị thế hiện tại khác mã đã xác nhận của nhánh probability.');
+    }
+    if (intent.probabilityPositionId && this.#client.now() >= intent.probabilityExitAt) {
+      return { message: await this.#finishProbabilityPosition(intent, position) };
     }
 
     const ids = orders.map(orderIdentity);
@@ -639,8 +672,47 @@ export class ExchangeTrader {
         || !orders.some((protective) => isProtective(protective, intent, 'TAKE_PROFIT_MARKET', intent.target))) {
       throw new Error('Chưa xác nhận đủ SL và TP giảm vị thế.');
     }
-    return { message: `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`,
-      protectionConfirmed: true };
+    const message = intent.probabilityExitAt !== undefined && !probabilityPositionId
+      && this.#client.now() >= intent.probabilityExitAt
+      ? '[PROBABILITY_TIME_WAIT] BingX chưa trả mã vị thế để xác nhận lệnh đóng.'
+      : `Vị thế ${this.#mode} ${intent.clientId} đang mở và đã xác nhận SL/TP.`;
+    return { message,
+      protectionConfirmed: true, probabilityPositionId };
+  }
+
+  async #finishProbabilityPosition(intent, position) {
+    const clientOrderId = `exit-${hash(intent.clientId).slice(0, 32)}`;
+    const params = {
+      symbol: this.#symbol, clientOrderId, side: intent.side === 'LONG' ? 'SELL' : 'BUY',
+      positionSide: 'BOTH', type: 'MARKET', reduceOnly: 'true', quantity: intent.quantity,
+    };
+    if (intent.probabilityExitReserved) {
+      try {
+        const result = payloadObject(await this.#client.signedGet(ORDER, { symbol: this.#symbol, clientOrderId }), 'order');
+        if (result.clientOrderId !== clientOrderId || result.symbol !== this.#symbol || result.side !== params.side
+            || result.positionSide !== 'BOTH') throw new Error('Chi tiết lệnh đóng không khớp.');
+        return `[PROBABILITY_TIME_WAIT] Lệnh đóng ${clientOrderId} · ${displayReason(result.status)}. Đang đối soát vị thế.`;
+      } catch (error) {
+        return `[PROBABILITY_TIME_WAIT] Chưa xác nhận lệnh đóng ${clientOrderId}. ${error.message}`;
+      }
+    }
+    await this.#checkOneWay();
+    const latest = await this.#positions();
+    if (latest.length !== 1 || orderIdentity({ orderId: latest[0].positionId }) !== intent.probabilityPositionId
+        || latest[0].positionSide !== position.positionSide
+        || decimalUnits(latest[0].positionAmt) !== decimalUnits(position.positionAmt)
+        || positiveUnits(latest[0].avgPrice) !== positiveUnits(position.avgPrice)) {
+      return '[PROBABILITY_TIME_WAIT] Vị thế thay đổi trong lúc đối soát.';
+    }
+    if (!this.#maySubmit()) return '[PROBABILITY_TIME_WAIT] Worker đang dừng.';
+    this.#save({ ...intent, probabilityExitReserved: true });
+    this.#writeReview('PROBABILITY_TIME_EXIT', `${this.#mode} ${this.#symbol}`, `${intent.clientId} · ${clientOrderId}`);
+    try {
+      await this.#client.signedPost(ORDER, params);
+    } catch (error) {
+      return `[PROBABILITY_TIME_WAIT] Đang đối soát lệnh đóng ${clientOrderId}. ${error.message}`;
+    }
+    return `[PROBABILITY_TIME_EXIT] Đã gửi lệnh giảm vị thế ${clientOrderId}.`;
   }
 
   async #cycle() {
@@ -711,6 +783,21 @@ export class ExchangeTrader {
     const early = inspectM5(snapshot, current, this.#rewardRisk, 'early');
     const previous = this.#state.intent;
     const ready = [];
+    if (this.#probabilityModel?.symbol === this.#symbol) {
+      const setup = this.#directionFilter ? inspectScalp(snapshot, quote) : scalp;
+      if (setup?.triggered) {
+        const { signal } = setup;
+        const result = this.#scoreProbability(signal, quote);
+        const logKey = `${signal.candleTime}:${signal.side}:${result.reason}`;
+        if (logKey !== this.#probabilityLogKey) {
+          this.#probabilityLogKey = logKey;
+          this.#writeReview('PROBABILITY_SCORE', `${this.#mode} ${this.#symbol} ${signal.side}`, formatProbability(result));
+        }
+        if (result.eligible) {
+          ready.push({ name: 'probability', signal, run: () => this.#scalpCycle(snapshot, quote, undefined, 'probability') });
+        }
+      }
+    }
     if (scalp?.triggered) {
       ready.push({ name: 'scalp', signal: scalp.signal, run: () => this.#scalpCycle(snapshot, quote, sideOverride) });
     }
@@ -829,13 +916,18 @@ export class ExchangeTrader {
     }
   }
 
-  async #scalpCycle(snapshot, quote, sideOverride) {
+  #scoreProbability(signal, quote, stop = signal.scalp.stopPrices.at(-1), target = signal.scalp.targetPrice) {
+    return assessProbability(this.#probabilityModel, { symbol: this.#symbol, side: signal.side,
+      now: this.#client.now(), bid: quote.bid, ask: quote.ask, stop, target, atr: signal.indicators.atr14M5 });
+  }
+
+  async #scalpCycle(snapshot, quote, sideOverride, entryCase = 'scalp') {
     const assessment = inspectScalp(snapshot, quote, sideOverride);
     if (assessment.reason) {
-      const review = this.#reviews.get('scalp');
+      const review = this.#reviews.get(entryCase);
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
           && assessment.code === 'SCALP_INVALIDATED') {
-        this.#reviews.set('scalp', { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` });
+        this.#reviews.set(entryCase, { ...review, approved: false, message: `[${assessment.code}] ${assessment.reason}` });
       }
       return `[${assessment.code}] ${this.#symbol} ${assessment.reason}`;
     }
@@ -843,7 +935,8 @@ export class ExchangeTrader {
     const { triggered } = assessment;
     let { signal } = assessment;
     if (this.#entryMode === 'combined') {
-      signal = { ...signal, entryCase: 'scalp', takeMove: favorableMove(snapshot, signal.side, signal.observedAt) };
+      signal = { ...signal, entryCase,
+        ...(entryCase === 'scalp' ? { takeMove: favorableMove(snapshot, signal.side, signal.observedAt) } : {}) };
     }
     const fingerprint = hash(JSON.stringify({ candleTime: signal.candleTime, side: signal.side, scalp: signal.scalp }));
     const previous = this.#state.intent;
@@ -855,7 +948,7 @@ export class ExchangeTrader {
     }
     if (!this.#maySubmit() || !currentSignal(this.#client.now(), signal)) return '[SCALP_EXPIRED] Tín hiệu đã hết hạn hoặc bot đã dừng.';
 
-    const cached = this.#reviews.get('scalp');
+    const cached = this.#reviews.get(entryCase);
     let review = cached?.candleTime === signal.candleTime ? cached : null;
     let contract;
     if (!review) {
@@ -867,7 +960,8 @@ export class ExchangeTrader {
       const estimatedEntry = long
         ? (triggered ? quote.askUnits : trigger + spread)
         : (triggered ? quote.bidUnits : trigger - spread);
-      const allowedStops = signal.scalp.stopPrices.filter(aiStopPrice => {
+      const stopChoices = entryCase === 'probability' ? [signal.scalp.stopPrices.at(-1)] : signal.scalp.stopPrices;
+      const allowedStops = stopChoices.filter(aiStopPrice => {
         try {
           plan(this.#symbol, signal.referencePrice, { ...signal, aiStopPrice }, estimatedEntry,
             this.#notional, this.#rewardRisk, contract);
@@ -882,7 +976,7 @@ export class ExchangeTrader {
       if (!this.#maySubmit() || !currentSignal(now, signal) || !currentQuote(now, quote.timestamp)) {
         return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
       }
-      review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint, 'scalp');
+      review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint, entryCase);
     }
 
     if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
@@ -897,9 +991,12 @@ export class ExchangeTrader {
     const confirmed = inspectScalp(snapshot, fresh, sideOverride);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
       if (confirmed.code === 'SCALP_INVALIDATED') {
-        this.#reviews.set('scalp', { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` });
+        this.#reviews.set(entryCase, { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` });
       }
       return `[SCALP_RECHECK] ${confirmed.reason ?? 'Báo giá mới chưa xác nhận điểm kích hoạt đã duyệt.'}`;
+    }
+    if (entryCase === 'probability' && confirmed.signal.scalp.pullbackOpenTime !== signal.scalp.pullbackOpenTime) {
+      return '[PROBABILITY_RECHECK] Nhịp hồi đã thay đổi.';
     }
     return this.#executePlan(review.signal, signal.referencePrice, contract, fresh);
   }
@@ -982,6 +1079,13 @@ export class ExchangeTrader {
     } catch (error) {
       if (this.#entryMode !== 'combined') throw error;
       return `[COMBINED_PLAN_SKIP] ${error.message}`;
+    }
+    if (signal.entryCase === 'probability') {
+      const result = this.#scoreProbability(signal, quote, Number(intent.stop), Number(intent.target));
+      const detail = formatProbability(result);
+      if (!result.eligible) return `[PROBABILITY_RECHECK] ${detail}`;
+      intent.probabilityExitAt = quote.timestamp + PROBABILITY_HORIZON_MS;
+      this.#writeReview('PROBABILITY_READY', `${this.#mode} ${this.#symbol} ${intent.clientId}`, detail);
     }
     return this.#submit(intent, signal, quote.timestamp);
   }

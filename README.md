@@ -40,6 +40,14 @@ Bot thử TP gần hơn theo phân vị 75% của biên độ thuận hướng t
 
 Blueprint Render bật `BINGX_LIVE_COMBINED=true` để worker đã cấu hình xác nhận LIVE dùng `combined`. Đặt biến thành `false` để worker dùng `BINGX_ENTRY_MODE` thông thường. Khi chạy bằng CLI, chọn `--entry-mode combined` với `--ai` và các xác nhận áp dụng cho chế độ tương ứng.
 
+#### Nhánh xác suất
+
+`BINGX_PROBABILITY_ENTRY=true` bật ứng viên `probability` trong `combined` cho BTC-USDT. Khi tín hiệu hồi M15 theo H1 kích hoạt, mô hình hồi quy logistic tính xác suất TP trước SL, SL trước TP hoặc hết 15 phút từ khoảng cách tới SL/TP chia cho ATR. Bot xét nhánh này trước scalp nếu kỳ vọng sau chi phí lớn hơn 3 bp và TP ròng dương. AI duyệt ứng viên với mức SL cố định đã dùng trong mô phỏng. Bot giữ TP vùng cản và tính lại kỳ vọng bằng bid/ask mới cùng mức SL/TP đã làm tròn. Các nhánh trong một vòng vẫn dùng cơ chế chờ khi xung đột hướng.
+
+Log `PROBABILITY_SCORE` ghi xác suất và lợi nhuận kỳ vọng. `COMBINED_ORDER` ghi nhánh `probability` khi bot gửi lệnh. Với lệnh đã khớp đủ mà vị thế vẫn mở sau 15 phút kể từ báo giá cuối lúc gửi, worker kiểm tra mã vị thế đã xác nhận cùng SL/TP rồi gửi một lệnh Market giảm vị thế theo One-way. Worker lưu dấu giữ chỗ trước khi gửi và dùng mã đóng xác định từ mã mở để đối soát khi phản hồi chưa rõ. Các lệnh bảo vệ native duy trì trong lúc chờ đối soát. Nếu BingX còn lệnh chờ hoặc vị thế, bot chờ kết quả đối soát trước vòng xét điểm vào tiếp theo.
+
+Mô hình đi kèm học từ 381 mẫu hồi M15 trong 120 ngày dữ liệu trước ngày 12/12/2026 UTC. Mô hình chỉ xét lệnh trong 14 ngày kể từ cuối tập dữ liệu. Khi mô hình hết hạn hoặc kỳ vọng thấp, các ứng viên khác vẫn được xét theo điều kiện của từng nhánh. Để xuất hệ số mới từ ít nhất 155 ngày nến M1 hợp đồng BTC-USDT liên tục, dùng `node research/fit-live-probability.mjs candles.csv`. CSV có tiêu đề `time,open,high,low,close,volume`, thời gian mở tính bằng mili giây UTC. Kết quả xuất là nội dung cho `src/scalp-probability-model.json`.
+
 ## 1. Chạy mô phỏng
 
 Chạy các lệnh từ thư mục `js-bot` chứa `package.json`.
