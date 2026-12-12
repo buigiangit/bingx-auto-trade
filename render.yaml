@@ -29,3 +29,5 @@ services:
         value: "true"
       - key: BINGX_PROBABILITY_ENTRY
         value: "true"
+      - key: BINGX_SKIP_H4
+        value: "true"

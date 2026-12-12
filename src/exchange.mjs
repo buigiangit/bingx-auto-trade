@@ -375,10 +375,11 @@ export class ExchangeTrader {
   #momentumLog;
   #probabilityModel;
   #probabilityLogKey;
+  #skipH4;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
     entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
-    probabilityModel }) {
+    probabilityModel, skipH4 = false }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
@@ -389,6 +390,7 @@ export class ExchangeTrader {
         || (onFill !== undefined && typeof onFill !== 'function')
         || (momentumLog !== undefined && (typeof momentumLog !== 'function' || !hasScalp))
         || (probabilityModel !== undefined && (entryMode !== 'combined' || !validProbabilityModel(probabilityModel)))
+        || typeof skipH4 !== 'boolean' || (skipH4 && !intrabar)
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -407,6 +409,7 @@ export class ExchangeTrader {
     this.#priceFeed = priceFeed;
     this.#onFill = onFill;
     this.#probabilityModel = probabilityModel;
+    this.#skipH4 = skipH4;
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
@@ -725,7 +728,8 @@ export class ExchangeTrader {
     let snapshot, quote;
     try {
       snapshot = await this.#client.snapshot(this.#symbol, {
-        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed), ...(withBook ? { includeM1: true } : {}),
+        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
+        ...(withBook ? { includeM1: true } : {}), ...(this.#skipH4 ? { includeH4: false } : {}),
       });
       if (withBook) quote = await this.#quote(true);
       else if (this.#intrabar) quote = await this.#entryQuote();
@@ -805,7 +809,8 @@ export class ExchangeTrader {
       const signal = {
         side: momentum.side, candleTime: quote.timestamp - quote.timestamp % M5_MS,
         observedAt: quote.timestamp, referencePrice: momentum.entry,
-        stopDistance: Math.abs(momentum.entry - momentum.stop), momentum,
+        stopDistance: Math.abs(momentum.entry - momentum.stop),
+        takeDistance: Math.abs(momentum.target - momentum.entry), momentum,
       };
       ready.push({ name: 'momentum', signal, run: () => this.#indicatorCycle(snapshot, { signal }, 'momentum') });
     }

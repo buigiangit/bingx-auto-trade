@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { runShadow, ScalpShadow } from '../research/scalp-shadow.mjs';
-import { OpenAIAnalysisError } from '../src/ai.mjs';
+import { OpenAIAnalysisError, OpenAIAnalyzer } from '../src/ai.mjs';
 import { inspectScalp } from '../src/scalp.mjs';
 import { BingXError } from '../src/bingx.mjs';
 import { ExchangeTrader } from '../src/exchange.mjs';
@@ -458,15 +458,21 @@ test('probability can win the case once and reserves a single reduce-only timeou
   const orders = [];
   const logs = [];
   const { create, client, state } = makeExchange(t, {
-    mode: 'live', intrabar: true, entryMode: 'combined', probabilityModel: probabilityFixture(10),
+    mode: 'live', intrabar: true, entryMode: 'combined', probabilityModel: probabilityFixture(10), skipH4: true,
     reviewLog: message => logs.push(message),
     entryFilter: async ({ signal }) => {
       review.push(signal.entryCase);
       assert.deepEqual(signal.allowedStops, signal.scalp.stopPrices.slice(-1));
+      assert.equal(Object.hasOwn(signal.scalp, 'h4'), false);
       return { decision: 'approve', reason: 'Giá xác nhận nhịp hồi.', stopLossPrice: signal.allowedStops[0] };
     },
   });
   scalpMarket(client, 1);
+  client.snapshot = async (_symbol, { includeH4 }) => {
+    assert.equal(includeH4, false);
+    const { h4, ...market } = scalpSnapshot(1);
+    return { ...market, skipH4: true };
+  };
   const originalPost = client.signedPost;
   client.signedPost = async function (path, params) {
     if (params.reduceOnly !== 'true') {
@@ -604,6 +610,37 @@ test('combined LIVE reviews strict first and can fall back to a valid early setu
   }
 });
 
+test('combined LIVE can submit a strict signal from H1 without any H4 candles', async t => {
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined', skipH4: true,
+    async entryFilter({ signal, snapshot }) {
+      assert.equal(signal.entryCase, 'strict');
+      assert.equal(signal.side, 'LONG');
+      assert.equal(snapshot.skipH4, true);
+      assert.equal(Object.hasOwn(snapshot, 'h4'), false);
+      return { decision: 'approve', reason: 'H1 giữ xu hướng tăng.', stopLossPrice: 103.1 };
+    },
+  });
+  scalpMarket(client, 1);
+  client.snapshot = async (_symbol, options) => {
+    assert.equal(options.includeH4, false);
+    return {
+      skipH4: true,
+      h1: snapshot(1).h1,
+      m15: candles(M15_MS, [...Array(24).fill(104), 104.2]),
+      m5: candles(M5_MS, Array.from({ length: 60 }, (_, i) => 100 + (i === 59 ? 4 : i / 10))),
+    };
+  };
+  client.book.push([-894.5, 0.02], [-894.5, 0.02]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /COMBINED_STRICT.*đã xác nhận SL\/TP/);
+    assert.equal(state().intent.entryCase, 'strict');
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+});
+
 test('combined LIVE waits when a ready scalp signal opposes a ready strict signal', async t => {
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     directionFilter: async () => ({ direction: 'SHORT', reason: 'Vùng M15 nghiêng xuống.' }),
@@ -633,11 +670,22 @@ test('combined LIVE waits when a ready scalp signal opposes a ready strict signa
 
 test('combined LIVE requires momentum retest and fresh confirmation before reserving one order', async t => {
   const checked = [];
+  let reviewedStop;
+  const analyzer = new OpenAIAnalyzer({ apiKey: 'fixture-api-key', fetchImpl: async (_url, init) => {
+    const input = JSON.parse(JSON.parse(init.body).input);
+    assert.equal(input.candidate.momentum.score >= 80, true);
+    assert.ok(input.candidate.takeDistance > 0);
+    return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text: JSON.stringify({
+        decision: 'approve', reason: 'Giá lấy lại mốc sau retest.', stopLossPrice: reviewedStop,
+      }) }] }] });
+  } });
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
-    async entryFilter({ signal }) {
-      checked.push(signal.entryCase);
-      assert.equal(signal.momentum.retested, true);
-      return { decision: 'approve', reason: 'Giá lấy lại mốc sau retest.', stopLossPrice: signal.momentum.stop };
+    async entryFilter(context) {
+      checked.push(context.signal.entryCase);
+      assert.equal(context.signal.momentum.retested, true);
+      reviewedStop = context.signal.momentum.stop;
+      return analyzer.analyze(context);
     },
   });
   scalpMarket(client, 1);

@@ -53,7 +53,7 @@ export function relativeVolume(candles) {
 }
 
 /** Find a pullback from closed candles. Only the bid/ask can activate it. */
-export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }, sideOverride) {
+export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask, timestamp }, sideOverride) {
   if (sideOverride !== undefined && !['LONG', 'SHORT'].includes(sideOverride)) throw new RangeError('Hướng scalp không hợp lệ.');
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(bid)
       || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
@@ -61,10 +61,11 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }, s
   }
   const candleTime = timestamp - timestamp % M5_MS;
   const frames = [
-    ['H4', h4, H4_MS, MIN_H4_CANDLES], ['H1', h1, H1_MS, MIN_H1_CANDLES],
+    ['H4', h4, H4_MS, skipH4 ? 0 : MIN_H4_CANDLES], ['H1', h1, H1_MS, MIN_H1_CANDLES],
     ['M15', m15, M15_MS, MIN_M15_CANDLES], ['M5', m5, M5_MS, 35], ['M1', m1, M1_MS, 2],
   ];
-  const histories = frames.map(([, candles, interval]) => closedSegment(candles ?? [], interval, candleTime));
+  const histories = frames.map(([, candles, interval, minimum]) =>
+    minimum === 0 ? [] : closedSegment(candles ?? [], interval, candleTime));
   const missing = frames.findIndex(([, , , minimum], index) => histories[index].length < minimum);
   if (missing >= 0) return waiting('SCALP_HISTORY', `Đang chờ nến ${frames[missing][0]} đã đóng và liên tục.`);
 
@@ -72,7 +73,7 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }, s
   const h1Side = trend(h1Bars, 20, 50);
   const side = sideOverride ?? h1Side;
   if (!side) return waiting('SCALP_H1', 'H1 chưa có hướng rõ theo EMA20 và EMA50.');
-  const h4Side = trend(h4Bars, 50, 200) ?? 'NEUTRAL';
+  const h4Context = skipH4 ? {} : { h4: trend(h4Bars, 50, 200) ?? 'NEUTRAL' };
   const long = side === 'LONG';
   const direction = long ? 1 : -1;
   const entry = long ? ask : bid;
@@ -139,7 +140,7 @@ export function inspectScalp({ h4, h1, m15, m5, m1 }, { bid, ask, timestamp }, s
     triggered: direction * (triggerQuote - triggerPrice) >= 0,
     signal: {
       side, candleTime, observedAt: timestamp, referencePrice: entry,
-      scalp: { h4: h4Side, h1: h1Side ?? 'NEUTRAL', level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices,
+      scalp: { ...h4Context, h1: h1Side ?? 'NEUTRAL', level, pullbackOpenTime, triggerPrice, barrier, targetPrice, stopPrices,
         ...(sideOverride ? { directionSource: 'AI' } : {}) },
       indicators: { ...rsi(m5Bars), atr14M5: display(m5Atr), atr14M15: display(m15Atr),
         ema20M5: display(ema(m5Bars, 20)), ema20H1: display(ema(h1Bars, 20)), ema50H1: display(ema(h1Bars, 50)),

@@ -209,6 +209,7 @@ export async function run(args, {
       : undefined;
     const probabilityModel = entryMode === 'combined' && symbol === SCALP_PROBABILITY_MODEL.symbol
       && env.BINGX_PROBABILITY_ENTRY?.trim() === 'true' ? SCALP_PROBABILITY_MODEL : undefined;
+    const skipH4 = ['vst', 'live'].includes(command) && env.BINGX_SKIP_H4?.trim() === 'true';
     let cycle;
     if (command === 'paper') {
       const client = new BingXClient({ mode: 'paper' });
@@ -229,7 +230,7 @@ export async function run(args, {
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
-        probabilityModel,
+        probabilityModel, skipH4,
         momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
           ? log : undefined,
       });
@@ -252,7 +253,9 @@ export async function run(args, {
       cycle = async () => logCycle(await trader.cycle());
     }
 
-    log(`${command.toUpperCase()} ${symbol}${ai ? ` · AI ${ai.model}` : ''}${entryMode === 'strict' ? '' : ` · entry ${entryMode}`}${useAiDirection ? ' · AI chọn hướng' : ''}${probabilityModel ? ' · probability' : ''} · ${statePath}`);
+    const entryDetails = [entryMode !== 'strict' && `entry ${entryMode}`, useAiDirection && 'AI chọn hướng',
+      probabilityModel && 'probability', skipH4 && 'bỏ H4'].filter(Boolean);
+    log([`${command.toUpperCase()} ${symbol}`, ...(ai ? [`AI ${ai.model}`] : []), ...entryDetails, statePath].join(' · '));
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;
