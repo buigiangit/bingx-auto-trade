@@ -715,6 +715,38 @@ test('combined reports missing M5 history separately from a wide bid/ask spread'
   }
 });
 
+for (const { decision, trigger } of [
+  { decision: 'AI_DIRECTION_WAIT', trigger: 3.6 }, { decision: 'AI_SKIP', trigger: 3.6 },
+]) {
+  test(`combined observes ${decision} at a triggered scalp without sending a LIVE order`, async t => {
+    const samples = [];
+    let book;
+    const options = {
+      mode: 'live', intrabar: true, entryMode: 'combined',
+      rankObserver: { get quote() { return book; }, observe(candidate) { samples.push(candidate); } },
+      async entryFilter() {
+        assert.equal(decision, 'AI_SKIP');
+        return { decision: 'skip', reason: 'Đà chưa rõ.' };
+      },
+      ...(decision === 'AI_DIRECTION_WAIT' ? { directionFilter: async () => ({ direction: 'WAIT', reason: 'Đà chưa rõ.' }) } : {}),
+    };
+    const { create, client, state } = makeExchange(t, options);
+    scalpMarket(client, 1);
+    client.book.push([trigger, 0.10]);
+    book = { timestamp: client.time - client.quoteAge, bid: 1003.55, ask: 1003.65 };
+    const trader = create();
+    try {
+      assert.match(await trader.cycle(), new RegExp(decision === 'AI_SKIP' ? 'SCALP_AI' : decision));
+      assert.deepEqual(samples.map(({ decision, entryCase }) => [decision, entryCase]), [[decision, 'scalp']]);
+      assert.match(samples[0].reason, /Đà chưa rõ/);
+      assert.equal(state().intent, null);
+      assert.equal(client.submissions.length, 0);
+    } finally {
+      trader.close();
+    }
+  });
+}
+
 test('combined LIVE waits when a ready scalp signal opposes a ready strict signal', async t => {
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     directionFilter: async () => ({ direction: 'SHORT', reason: 'Vùng M15 nghiêng xuống.' }),

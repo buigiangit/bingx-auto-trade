@@ -46,6 +46,10 @@ Blueprint đặt `BINGX_SKIP_H4=true` cho worker LIVE/VST. Với cấu hình nà
 
 Blueprint bật `BINGX_M15_NEUTRAL_ENTRY=true` cho `combined`. Nếu H1 trung tính, bot có thể chọn hướng từ giá đóng và EMA20/50 của M15. Nhánh `m15_neutral` cần nhịp hồi đúng vùng, mức kích hoạt M1, AI duyệt SL và báo giá mới xác nhận. Nhánh được xét sau các ứng viên hiện có và chờ nếu trái hướng nhóm đó. Bot dùng chung cấu hình khối lượng, kiểm tra tỷ lệ TP/SL sau chi phí và giới hạn một lệnh mỗi nến M5.
 
+Blueprint bật `BINGX_AI_RANK_OBSERVE=true` để đo các điểm vào bị AI bỏ qua trong `LIVE combined` cho BTC-USDT. Tìm `AI_RANK_BOOK_READY` trong Render Logs để xác nhận đã nhận bid/ask từ BingX. `AI_RANK_OPEN` ghi lý do, điểm Rank 0–100 theo mẫu lịch sử và EV sau chi phí theo bp (1 bp = 0,01%). `AI_RANK_RESULT` ghi TP, SL, TIME sau 15 phút hoặc DATA_GAP nếu mất dữ liệu. Rank và EV để trống khi mô hình hết hạn sau 30 ngày hoặc chưa học nhánh đó, kể cả nhánh probability.
+
+Với `AI_DIRECTION_WAIT`, mẫu chỉ xuất hiện khi scalp theo H1 đã tới điểm kích hoạt và dùng SL/TP kỹ thuật. Với `AI_SKIP`, bot mô phỏng kế hoạch có SL kỹ thuật từ tín hiệu đã tới AI. Bộ đo dùng bid/ask thực và giả định phí, trượt giá mỗi loại 5 bp mỗi chiều. Các kết quả được ghi độc lập theo tín hiệu và dùng cho nghiên cứu. Trường hợp worker tắt đột ngột có thể để lại bản ghi mở thiếu kết quả. Bộ đo không gửi lệnh BingX hoặc tin Telegram.
+
 Trong Logs, `m15_neutral` xuất hiện ở dòng khởi động. `COMBINED_ORDER` ghi tên nhánh nếu bot chọn gửi lệnh. `COMBINED_M5_HISTORY` báo số nến M5 đã đóng liên tục. `COMBINED_SPREAD` ghi chênh lệch bid/ask thực tế và ngưỡng cho phép.
 
 #### Nhánh xác suất
