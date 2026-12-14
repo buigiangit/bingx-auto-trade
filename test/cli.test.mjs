@@ -22,6 +22,19 @@ test('vst-test requires its own confirmation before reading keys', async () => {
   assert.deepEqual(errors, ['Lệnh vst-test cần --confirm-vst-test-order.']);
 });
 
+test('LIVE combined pauses new signals for a malformed BINGX_AI_MIN_SCORE', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bingx-ai-score-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', () => assert.fail('A flat account should make no request with invalid configuration'));
+  const logs = [];
+  const env = { OPENAI_API_KEY: 'mock-openai', BINGX_API_KEY: 'mock-bingx', BINGX_API_SECRET: 'mock-secret',
+    BINGX_AI_MIN_SCORE: '8.5' };
+  const args = ['live', '--ai', '--entry-mode', 'combined', '--notional', '10', '--confirm-live-orders',
+    '--once', '--state', join(tmp, 'live.json')];
+  assert.equal(await run(args, { env, err: line => logs.push(line) }), 0);
+  assert.ok(logs.some(line => line.includes('[AI_SCORE_CONFIG]') && line.includes('tạm dừng vào lệnh mới')));
+});
+
 test('vst-test confirms a fully protected test order and forwards its Telegram notification', async t => {
   const tmp = mkdtempSync(join(tmpdir(), 'vst-test-order-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));

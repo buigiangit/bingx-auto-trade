@@ -98,9 +98,9 @@ function makeExchange(t, { mode = 'vst', side = 'LONG', ...options } = {}) {
       this.positions = [{ symbol: SYMBOL, positionSide: side, positionAmt: params.quantity, avgPrice: fillPrice, leverage: 10 }];
     },
   };
-  const create = () => new ExchangeTrader({
+  const create = (overrides = {}) => new ExchangeTrader({
     statePath, symbol: SYMBOL, notional: '25', rewardRisk: 1.5,
-    client, accountIdentity: 'mock-key', ...options,
+    client, accountIdentity: 'mock-key', ...options, ...overrides,
   });
   return { create, client, state: () => StateFile.read(statePath) };
 }
@@ -746,6 +746,69 @@ for (const { decision, trigger } of [
     }
   });
 }
+
+test('LIVE score threshold accepts the same seven-point candidate at 7 and blocks it at 8', async t => {
+  const scores = { structure: 3, momentum: 2, room: 2 };
+  for (const minimum of [8, 7]) {
+    const logs = [];
+    const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+      minEntryScore: minimum, reviewLog: message => logs.push(message),
+      entryFilter: async ({ scoreRisk, signal }) => {
+        assert.equal(scoreRisk, true);
+        return { decision: 'approve', reason: 'Vùng giữ, đà vừa phải.', scores, stopLossPrice: signal.allowedStops[0] };
+      },
+    });
+    scalpMarket(client, 1);
+    client.book.push([3.6], [3.6]);
+    const trader = create();
+    try {
+      await trader.cycle();
+      assert.equal(client.submissions.length, minimum === 7 ? 1 : 0);
+      const code = minimum === 7 ? 'AI_APPROVE' : 'AI_SCORE_LOW';
+      assert.ok(logs.some(line => line.startsWith(`[${code}]`) && line.includes(`Điểm 7/10 · Ngưỡng ${minimum}/10`)));
+    } finally {
+      trader.close();
+    }
+    if (minimum === 7) {
+      assert.equal(state().intent.state, 'protected');
+      const blocked = create({ minEntryScore: Infinity });
+      try {
+        assert.match(await blocked.cycle(), /đã xác nhận SL\/TP/);
+        assert.equal(client.submissions.length, 1);
+      } finally {
+        blocked.close();
+      }
+    }
+  }
+});
+
+test('lowering the LIVE score cannot override an AI veto, missing score, broken structure, or invalid stop', async t => {
+  const scores = { structure: 4, momentum: 3, room: 3 };
+  const base = { decision: 'approve', scores, reason: 'Nến vừa kiểm tra.' };
+  for (const [result, expected] of [
+    [{ ...base, decision: 'skip' }, 'AI_SKIP'],
+    [{ ...base, scores: undefined }, 'AI_INVALID'],
+    [{ ...base, scores: { ...scores, structure: 0 } }, 'AI_SKIP'],
+    [{ ...base, stopLossPrice: 1 }, 'AI_INVALID'],
+  ]) {
+    const logs = [];
+    const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+      minEntryScore: 0, reviewLog: message => logs.push(message),
+      entryFilter: async ({ signal }) => ({ stopLossPrice: signal.allowedStops[0], ...result }),
+    });
+    scalpMarket(client, 1);
+    client.book.push([3.6]);
+    const trader = create();
+    try {
+      await trader.cycle();
+      assert.ok(logs.some(line => line.startsWith(`[${expected}]`)));
+      assert.equal(state().intent, null);
+      assert.equal(client.submissions.length, 0);
+    } finally {
+      trader.close();
+    }
+  }
+});
 
 test('combined LIVE waits when a ready scalp signal opposes a ready strict signal', async t => {
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',

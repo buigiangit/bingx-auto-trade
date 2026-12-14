@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 
-import { OpenAIAnalysisError } from './ai.mjs';
+import { OpenAIAnalysisError, riskScore } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
 import { MomentumShadow } from './momentum-shadow.mjs';
 import { inspectM15Neutral, inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
@@ -30,6 +30,7 @@ const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
 const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early', 'm15_neutral'];
+const rankReviewCodes = new Set(['AI_SKIP', 'AI_SCORE_LOW']);
 
 function midpoint({ bid, ask, timestamp }) {
   return { price: bid + (ask - bid) / 2, timestamp };
@@ -386,10 +387,11 @@ export class ExchangeTrader {
   #skipH4;
   #useM15Neutral;
   #rankObserver;
+  #minEntryScore;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
     entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
-    probabilityModel, skipH4 = false, useM15Neutral = false, rankObserver }) {
+    probabilityModel, skipH4 = false, useM15Neutral = false, rankObserver, minEntryScore }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
@@ -402,6 +404,8 @@ export class ExchangeTrader {
         || (probabilityModel !== undefined && (entryMode !== 'combined' || !validProbabilityModel(probabilityModel)))
         || typeof skipH4 !== 'boolean' || (skipH4 && !intrabar)
         || typeof useM15Neutral !== 'boolean' || (useM15Neutral && entryMode !== 'combined')
+        || (minEntryScore !== undefined && (entryMode !== 'combined'
+          || (minEntryScore !== Infinity && (!Number.isInteger(minEntryScore) || minEntryScore < 0 || minEntryScore > 10))))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -424,6 +428,7 @@ export class ExchangeTrader {
     this.#useM15Neutral = useM15Neutral;
     this.#rankObserver = client.mode === 'live' && entryMode === 'combined' && symbol === 'BTC-USDT'
       ? rankObserver : undefined;
+    this.#minEntryScore = minEntryScore;
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
@@ -735,6 +740,7 @@ export class ExchangeTrader {
   async #cycle() {
     const previous = this.#state.intent;
     if (previous && previous.state !== 'complete') return this.#reconcile(previous);
+    if (this.#minEntryScore === Infinity) return '[AI_SCORE_CONFIG] BINGX_AI_MIN_SCORE cần là số nguyên từ 0 đến 10. Bot tạm dừng vào lệnh mới.';
 
     const scalp = this.#entryMode === 'scalp';
     const combined = this.#entryMode === 'combined';
@@ -912,7 +918,7 @@ export class ExchangeTrader {
 
     const reviewedThisCycle = !review;
     review ??= await this.#reviewEntry(snapshot, signal, fingerprint, entryMode);
-    if (review.code === 'AI_SKIP') this.#observeRank(snapshot, signal, entryMode, review.code, review.message, contract);
+    if (rankReviewCodes.has(review.code)) this.#observeRank(snapshot, signal, entryMode, review.code, review.message, contract);
     if (!review.approved) return review.message;
     try {
       if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
@@ -1027,11 +1033,11 @@ export class ExchangeTrader {
         return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
       }
       review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint, entryCase);
-      if (this.#rankObserver && review.code === 'AI_SKIP') review.shadowContract = contract;
+      if (this.#rankObserver && rankReviewCodes.has(review.code)) review.shadowContract = contract;
     }
 
     if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
-    if (triggered && review.code === 'AI_SKIP') {
+    if (triggered && rankReviewCodes.has(review.code)) {
       this.#observeRank(snapshot, review.signal, entryCase, review.code, review.message, review.shadowContract, sideOverride);
     }
     if (!review.approved) return `[SCALP_AI] ${review.message}`;
@@ -1104,12 +1110,14 @@ export class ExchangeTrader {
   }
 
   async #reviewEntry(snapshot, signal, fingerprint, entryMode) {
-    const candidate = { symbol: this.#symbol, snapshot, signal };
+    const scored = this.#minEntryScore !== undefined;
+    const candidate = { symbol: this.#symbol, snapshot, signal, ...(scored ? { scoreRisk: true } : {}) };
     const label = `${this.#mode} ${this.#symbol} ${signal.side} · ${entryMode} · nến ${new Date(signal.candleTime).toISOString()}`;
     const started = performance.now();
     let code = 'AI_INVALID';
     let approved = false;
     let approvedSignal = signal;
+    let grade = '';
     let message = 'Bộ lọc AI trả quyết định không hợp lệ. Bỏ qua tín hiệu.';
     try {
       const result = await this.#entryFilter(structuredClone(candidate), {
@@ -1117,12 +1125,25 @@ export class ExchangeTrader {
       });
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         const reason = displayReason(result.reason, MAX_ENTRY_REASON_CHARS);
-        if (reason && result.decision === 'approve') {
+        const score = scored ? riskScore(result.scores) : null;
+        if (score !== null) {
+          const { structure, momentum, room } = result.scores;
+          grade = ` · Điểm ${score}/10 · Ngưỡng ${this.#minEntryScore}/10 · Cấu trúc ${structure}/4 · Đà ${momentum}/3 · Dư địa ${room}/3`;
+        }
+        if (scored && score === null) {
+          message = 'AI trả điểm rủi ro sai định dạng. Bỏ qua tín hiệu.';
+        } else if (reason && result.decision === 'approve') {
           const problem = signal.scalp
             ? (signal.allowedStops.includes(result.stopLossPrice) ? null : 'ngoài các mức đã kiểm tra')
             : (signal.observedAt === undefined ? null : aiStopProblem(signal, result.stopLossPrice));
           if (problem) {
             message = `AI trả điểm SL ${problem}. Bỏ qua tín hiệu.`;
+          } else if (scored && (result.scores.structure === 0 || result.scores.room === 0)) {
+            code = 'AI_SKIP';
+            message = `Điểm cấu trúc hoặc dư địa bằng 0. ${reason}`;
+          } else if (scored && score < this.#minEntryScore) {
+            code = 'AI_SCORE_LOW';
+            message = `Điểm ${score}/10 dưới ngưỡng ${this.#minEntryScore}/10. ${reason}`;
           } else {
             approved = true;
             code = 'AI_APPROVE';
@@ -1143,7 +1164,7 @@ export class ExchangeTrader {
     const review = { candleTime: signal.candleTime, fingerprint, approved, code, message, signal: approvedSignal };
     this.#reviews.set(entryMode, review);
     const stop = approvedSignal.aiStopPrice === undefined ? '' : ` · SL ${approvedSignal.aiStopPrice}`;
-    this.#writeReview(code, label, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
+    this.#writeReview(code, label, `${message}${grade}${stop} · ${Math.round(performance.now() - started)} ms`);
     return review;
   }
 

@@ -212,6 +212,13 @@ export async function run(args, {
       && env.BINGX_PROBABILITY_ENTRY?.trim() === 'true' ? SCALP_PROBABILITY_MODEL : undefined;
     const skipH4 = ['vst', 'live'].includes(command) && env.BINGX_SKIP_H4?.trim() === 'true';
     const useM15Neutral = entryMode === 'combined' && env.BINGX_M15_NEUTRAL_ENTRY?.trim() === 'true';
+    const rawEntryScore = env.BINGX_AI_MIN_SCORE?.trim();
+    const scoreEntries = entryMode === 'combined' && (command === 'live' || (command === 'vst' && rawEntryScore !== undefined));
+    let minEntryScore;
+    if (scoreEntries) {
+      const threshold = rawEntryScore ?? '8';
+      minEntryScore = /^(?:[0-9]|10)$/.test(threshold) ? Number(threshold) : Infinity;
+    }
     let cycle;
     if (command === 'paper') {
       const client = new BingXClient({ mode: 'paper' });
@@ -237,7 +244,7 @@ export async function run(args, {
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
-        probabilityModel, skipH4, useM15Neutral, rankObserver,
+        probabilityModel, skipH4, useM15Neutral, rankObserver, minEntryScore,
         momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
           ? log : undefined,
       });
@@ -263,7 +270,9 @@ export async function run(args, {
 
     const entryDetails = [entryMode !== 'strict' && `entry ${entryMode}`, useAiDirection && 'AI chọn hướng',
       probabilityModel && 'probability', skipH4 && 'bỏ H4', useM15Neutral && 'm15_neutral',
-      rankObserver && 'AI Rank giả lập'].filter(Boolean);
+      rankObserver && 'AI Rank giả lập',
+      minEntryScore === Infinity ? 'BINGX_AI_MIN_SCORE sai định dạng'
+        : minEntryScore !== undefined && `điểm vào lệnh ≥ ${minEntryScore}/10`].filter(Boolean);
     log([`${command.toUpperCase()} ${symbol}`, ...(ai ? [`AI ${ai.model}`] : []), ...entryDetails, statePath].join(' · '));
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
