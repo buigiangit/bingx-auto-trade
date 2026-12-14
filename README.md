@@ -172,18 +172,21 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_API_KEY` | API key BingX của đúng môi trường bạn chọn |
 | `BINGX_API_SECRET` | Secret key BingX tương ứng |
 | `OPENAI_API_KEY` | API key từ OpenAI Platform |
-| `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT trước khi khớp |
+| `BINGX_NOTIONAL` | Ví dụ `10`, tức giá trị vị thế tham chiếu 10 USDT **cho mỗi lệnh** trước khi khớp |
 | `BINGX_TRADE_MODE` | `paper` để mô phỏng, `vst` cho tài khoản ảo, `live` cho tài khoản thật |
 | `BINGX_ENTRY_MODE` | Tùy chọn cho VST và live. Chọn `early` để vào sớm M5 hoặc `scalp` để dùng OpenAI duyệt trước và kích hoạt M1. Mặc định `strict` |
 | `BINGX_SCALP_AI_DIRECTION` | Tùy chọn. Đặt `true` trong `scalp` hoặc `combined` để OpenAI chọn LONG, SHORT hoặc WAIT cho nhánh scalp |
 | `BINGX_MOMENTUM_SHADOW` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để ghi điểm breakout khi worker quét điểm vào |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
-| `BINGX_SYMBOL` | Tùy chọn. Mặc định `BTC-USDT` |
+| `BINGX_COINS` | Tùy chọn trên worker. Ví dụ `BTC,AAVE,ETH`, bot đọc thành `BTC-USDT,AAVE-USDT,ETH-USDT` |
+| `BINGX_SYMBOL` | Dùng khi `BINGX_COINS` để trống. Mặc định `BTC-USDT` |
 | `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
 | `TELEGRAM_BOT_TOKEN` | Tùy chọn. Token của bot Telegram đã được thêm vào group |
 | `TELEGRAM_CHAT_ID` | Tùy chọn. Chat ID của group Telegram, giữ nguyên dấu trừ |
 
 Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc định chạy `paper` nếu chưa đặt chế độ. Để chạy thật, đặt `BINGX_TRADE_MODE=live`, `BINGX_CONFIRM_LIVE_ORDERS=true` và số tiền bạn chọn, rồi lưu và triển khai lại. Mở **Logs** để kiểm tra worker đã nhận chế độ và mã hợp đồng. Trước khi chạy worker, dừng bản bot trên máy tính nếu cả hai dùng cùng tài khoản BingX và mã hợp đồng.
+
+Sau khi lưu danh sách `BINGX_COINS` và deploy lại, tìm `BINGX_MARKETS` trong **Logs** để xem các hợp đồng đang quét. Có thể nhập mã ngắn hoặc mã đầy đủ, chẳng hạn `btc, AAVE-USDT, eth`. Bot đọc dữ liệu và quản lý lệnh riêng cho từng hợp đồng. Nhiều mã có thể mở vị thế cùng lúc. Với `BINGX_NOTIONAL=10` và ba mã, nếu cả ba cùng có lệnh thì giá trị vị thế tham chiếu cộng lại là 30 USDT. Nhánh xác suất và Rank giả lập đã huấn luyện tiếp tục chỉ dùng cho BTC-USDT. Khi bỏ một mã khỏi danh sách, worker vẫn đối soát lệnh đang được bot quản lý trên mã đó ở cùng chế độ và dừng quét lệnh mới cho mã đã bỏ.
 
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 

@@ -137,6 +137,7 @@ function paperConfig(values) {
 
 export async function run(args, {
   env = process.env, out = console.log, err = console.error, signal = new AbortController().signal,
+  getClient = config => new BingXClient(config), reconcileOnly = false,
 } = {}) {
   const [command, ...rest] = args;
   if (!command || ['help', '--help', '-h'].includes(command) || (rest.length === 1 && rest[0] === '--help')) {
@@ -221,7 +222,7 @@ export async function run(args, {
     }
     let cycle;
     if (command === 'paper') {
-      const client = new BingXClient({ mode: 'paper' });
+      const client = getClient({ mode: 'paper' });
       trader = new PaperTrader({ statePath, symbol, rewardRisk, config: paperConfig(values) });
       cycle = async () => {
         const snapshot = await client.snapshot(symbol);
@@ -232,8 +233,8 @@ export async function run(args, {
     } else {
       decimal(values.notional, 'notional', { exclusiveMin: true });
       const creds = credentials(env);
-      const client = new BingXClient({ mode, ...creds });
-      if (command === 'live' && !values.once) priceFeed = new BingXPriceFeed(symbol);
+      const client = getClient({ mode, ...creds });
+      if (command === 'live' && !values.once && !reconcileOnly) priceFeed = new BingXPriceFeed(symbol);
       if (priceFeed && entryMode === 'combined' && symbol === 'BTC-USDT' && ai
           && env.BINGX_AI_RANK_OBSERVE?.trim() === 'true') {
         rankFeed = new BingXPriceFeed(symbol, { stream: 'bookTicker' });
@@ -270,16 +271,22 @@ export async function run(args, {
 
     const entryDetails = [entryMode !== 'strict' && `entry ${entryMode}`, useAiDirection && 'AI chọn hướng',
       probabilityModel && 'probability', skipH4 && 'bỏ H4', useM15Neutral && 'm15_neutral',
+      reconcileOnly && 'chỉ đối soát vị thế',
       rankObserver && 'AI Rank giả lập',
       minEntryScore === Infinity ? 'BINGX_AI_MIN_SCORE sai định dạng'
         : minEntryScore !== undefined && `điểm vào lệnh ≥ ${minEntryScore}/10`].filter(Boolean);
     log([`${command.toUpperCase()} ${symbol}`, ...(ai ? [`AI ${ai.model}`] : []), ...entryDetails, statePath].join(' · '));
     while (!signal.aborted) {
+      if (reconcileOnly && trader.canScanFast) {
+        log(`[BINGX_MARKET_DRAINED] ${symbol} đã đối soát xong. Dừng theo dõi mã này.`);
+        return 0;
+      }
       const priceVersion = priceFeed?.version;
       let waitForPrice = false;
       try {
         await cycle();
         if (values.once) return 0;
+        if (reconcileOnly && trader.canScanFast) continue;
         waitForPrice = Boolean(priceFeed && trader.canScanFast);
       } catch (error) {
         logCycle(error.message);
