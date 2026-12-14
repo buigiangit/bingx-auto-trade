@@ -121,6 +121,12 @@ test('scalp snapshots anchor M1 to the M5 boundary and preserve candle volume', 
   assert.equal(snapshot.m1.at(-1).openTime, boundary - widths['1m']);
   assert.equal(snapshot.m5.at(-1).openTime, boundary - widths['5m']);
   assert.equal(snapshot.m5.at(-1).volume, 13.5);
+  const rolling = await client.snapshot('BTC-USDT',
+    { includeH4: false, includeM5: true, includeM1: true, rollingM1: true });
+  assert.equal(rolling.m1.at(-1).openTime, boundary + widths['1m']);
+  const anchored = await client.snapshot('BTC-USDT', { includeH4: false, includeM5: true, includeM1: true });
+  assert.equal(anchored.m1, snapshot.m1);
+  assert.deepEqual(intervals, ['1h', '15m', '5m', '1m', '1m']);
 });
 
 test('shared snapshots keep each market candle cache independent', async () => {

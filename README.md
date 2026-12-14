@@ -179,6 +179,7 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 | `BINGX_MOMENTUM_SHADOW` | Tùy chọn. Đặt `true` cùng `BINGX_ENTRY_MODE=scalp` để ghi điểm breakout khi worker quét điểm vào |
 | `BINGX_CONFIRM_LIVE_ORDERS` | Đặt `true` để bật giao dịch thật cùng `live`. Dùng `false` cho mô phỏng hoặc VST |
 | `BINGX_COINS` | Tùy chọn trên worker. Ví dụ `BTC,AAVE,ETH`, bot đọc thành `BTC-USDT,AAVE-USDT,ETH-USDT` |
+| `BINGX_IMPULSE_SHADOW` | Đặt `true` để ghi nhận giả lập nhịp phá vùng theo giây trên worker `LIVE combined` |
 | `BINGX_SYMBOL` | Dùng khi `BINGX_COINS` để trống. Mặc định `BTC-USDT` |
 | `OPENAI_MODEL` | Tùy chọn. Mặc định `gpt-6-luna` |
 | `TELEGRAM_BOT_TOKEN` | Tùy chọn. Token của bot Telegram đã được thêm vào group |
@@ -187,6 +188,12 @@ Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc l�
 Nhập khóa thật trực tiếp trong Render. Worker dùng AI và mặc định chạy `paper` nếu chưa đặt chế độ. Để chạy thật, đặt `BINGX_TRADE_MODE=live`, `BINGX_CONFIRM_LIVE_ORDERS=true` và số tiền bạn chọn, rồi lưu và triển khai lại. Mở **Logs** để kiểm tra worker đã nhận chế độ và mã hợp đồng. Trước khi chạy worker, dừng bản bot trên máy tính nếu cả hai dùng cùng tài khoản BingX và mã hợp đồng.
 
 Sau khi lưu danh sách `BINGX_COINS` và deploy lại, tìm `BINGX_MARKETS` trong **Logs** để xem các hợp đồng đang quét. Có thể nhập mã ngắn hoặc mã đầy đủ, chẳng hạn `btc, AAVE-USDT, eth`. Bot đọc dữ liệu và quản lý lệnh riêng cho từng hợp đồng. Nhiều mã có thể mở vị thế cùng lúc. Với `BINGX_NOTIONAL=10` và ba mã, nếu cả ba cùng có lệnh thì giá trị vị thế tham chiếu cộng lại là 30 USDT. Nhánh xác suất và Rank giả lập đã huấn luyện tiếp tục chỉ dùng cho BTC-USDT. Khi bỏ một mã khỏi danh sách, worker vẫn đối soát lệnh đang được bot quản lý trên mã đó ở cùng chế độ và dừng quét lệnh mới cho mã đã bỏ.
+
+### Quan sát nhịp phá vùng theo giây
+
+Trên worker `LIVE combined`, đặt `BINGX_IMPULSE_SHADOW=true` rồi lưu và triển khai lại để thu dữ liệu cho từng hợp đồng trong `BINGX_COINS`. Nhánh này dùng WebSocket công khai `bookTicker` và `trade`, cập nhật vùng M1, ATR M5 và vùng cản M15 ở nền. Bot kiểm tra nhịp phá vùng qua nhiều báo giá trong khoảng 0,75 giây và dùng lịch sử khối lượng 20 phút để so sánh dòng giao dịch. Điểm kỹ thuật từ 8/10 mở một bản ghi giả lập sau khi kiểm tra thanh khoản, SL/TP và chi phí. Nhánh chạy độc lập với chấm điểm AI.
+
+Tìm `FAST_SHADOW`, `FAST_BOOK`, `FAST_TRADE` và `FAST_CONTEXT` trong Render Logs khi khởi động. `FAST_READY` ghi tín hiệu và `FAST_RESULT` ghi TP, SL, hết hạn sau 15 phút hoặc thiếu dữ liệu. Bot lưu kết quả trên Persistent Disk trong tệp có đuôi `.impulse-shadow.json`, giả lập phí và trượt giá cùng mức 5 bp mỗi chiều. Các kết quả là quan sát theo tín hiệu và có thể trùng thời gian nắm giữ. Nhánh quan sát chỉ sử dụng dữ liệu thị trường và tệp thống kê.
 
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 

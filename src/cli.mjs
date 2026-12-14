@@ -6,6 +6,7 @@ import { DEFAULT_OPENAI_MODEL, OpenAIAnalyzer } from './ai.mjs';
 import { AIRankObserver } from './ai-rank.mjs';
 import { BingXClient } from './bingx.mjs';
 import { ExchangeTrader } from './exchange.mjs';
+import { startImpulseObserver } from './impulse-observer.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
 import { BingXPriceFeed } from './price-feed.mjs';
 import { SCALP_PROBABILITY_MODEL } from './scalp-probability.mjs';
@@ -145,7 +146,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader, priceFeed, telegram, rankFeed, rankObserver;
+  let trader, priceFeed, telegram, rankFeed, rankObserver, impulseObserver;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -266,6 +267,22 @@ export async function run(args, {
       }
       priceFeed?.start();
       rankFeed?.start();
+      if (priceFeed && entryMode === 'combined' && env.BINGX_IMPULSE_SHADOW?.trim() === 'true') {
+        try {
+          impulseObserver = startImpulseObserver({
+            symbol, statePath: `${statePath}.impulse-shadow.json`, notional: Number(values.notional), log,
+            readContracts: () => client.publicGet('/openApi/swap/v2/quote/contracts', { symbol }),
+            readSnapshot: () => client.snapshot(symbol, {
+              includeH4: false, includeM5: true, includeM1: true, reuseClock: true, rollingM1: true,
+            }),
+            now: () => {
+              try { return client.now(); } catch { return Date.now(); }
+            },
+          });
+        } catch (error) {
+          log(`[FAST_ERROR] ${symbol} ${error.message}`);
+        }
+      }
       cycle = async () => logCycle(await trader.cycle());
     }
 
@@ -273,6 +290,7 @@ export async function run(args, {
       probabilityModel && 'probability', skipH4 && 'bỏ H4', useM15Neutral && 'm15_neutral',
       reconcileOnly && 'chỉ đối soát vị thế',
       rankObserver && 'AI Rank giả lập',
+      impulseObserver && 'xung lực giả lập',
       minEntryScore === Infinity ? 'BINGX_AI_MIN_SCORE sai định dạng'
         : minEntryScore !== undefined && `điểm vào lệnh ≥ ${minEntryScore}/10`].filter(Boolean);
     log([`${command.toUpperCase()} ${symbol}`, ...(ai ? [`AI ${ai.model}`] : []), ...entryDetails, statePath].join(' · '));
@@ -306,6 +324,7 @@ export async function run(args, {
     err(error.message);
     return 1;
   } finally {
+    try { impulseObserver?.close(); } catch (error) { err(`[FAST_ERROR] ${error.message}`); }
     rankObserver?.close();
     rankFeed?.close();
     priceFeed?.close();
