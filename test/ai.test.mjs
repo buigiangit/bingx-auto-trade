@@ -132,6 +132,28 @@ test('sends the running M5 quote separately and reads the proposed absolute stop
   assert.deepEqual(await analyzer.analyze(input), result);
 });
 
+test('scored M5 review requests three integer components and rejects out-of-range grades', async () => {
+  const context = market({
+    side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,
+    referencePrice: 104, stopDistance: 4, takeDistance: 6,
+  });
+  context.snapshot.m5 = candles(M5_MS).map(bar => ({ ...bar, volume: 200 }));
+  let answer = { decision: 'approve', reason: 'Đà vừa phải.', stopLossPrice: 102,
+    scores: { structure: 3, momentum: 1, room: 3 } };
+  const analyzer = new OpenAIAnalyzer({ apiKey: SECRET, fetchImpl: async (_url, request) => {
+    const { input, text } = JSON.parse(request.body);
+    assert.equal(text.format.name, 'bingx_scored_trade_review');
+    assert.deepEqual(text.format.schema.properties.scores.required, ['structure', 'momentum', 'room']);
+    assert.equal(JSON.parse(input).candidate.indicators.relativeVolumeM5, 1);
+    return Response.json(message([{ type: 'output_text', text: JSON.stringify(answer) }]));
+  } });
+  assert.deepEqual(await analyzer.analyze({ ...context, scoreRisk: true }), answer);
+  for (const scores of [{ ...answer.scores, structure: 5 }, { ...answer.scores, room: 1.5 }, null]) {
+    answer = { ...answer, scores };
+    await assert.rejects(analyzer.analyze({ ...context, scoreRisk: true }), /điểm rủi ro/);
+  }
+});
+
 test('scalp sends only the approved stop choices, bid/ask and computed indicators for M1 preapproval', async () => {
   const context = market({
     side: 'LONG', candleTime: DECISION_TIME, observedAt: DECISION_TIME + 20_000,

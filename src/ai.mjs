@@ -31,6 +31,34 @@ const M5_FORMAT = {
     required: [...FORMAT.schema.required, 'stopLossPrice'],
   },
 };
+const RISK_LIMITS = { structure: 4, momentum: 3, room: 3 };
+const RISK_FORMAT = {
+  ...M5_FORMAT,
+  name: 'bingx_scored_trade_review',
+  schema: {
+    ...M5_FORMAT.schema,
+    properties: {
+      ...M5_FORMAT.schema.properties,
+      scores: {
+        type: 'object',
+        properties: Object.fromEntries(Object.keys(RISK_LIMITS).map(key => [key, { type: 'integer' }])),
+        required: Object.keys(RISK_LIMITS),
+        additionalProperties: false,
+      },
+    },
+    required: [...M5_FORMAT.schema.required, 'scores'],
+  },
+};
+export function riskScore(scores) {
+  if (!scores || typeof scores !== 'object' || Object.keys(scores).length !== Object.keys(RISK_LIMITS).length) return null;
+  let total = 0;
+  for (const [key, max] of Object.entries(RISK_LIMITS)) {
+    const value = scores[key];
+    if (!Number.isInteger(value) || value < 0 || value > max) return null;
+    total += value;
+  }
+  return total;
+}
 const DIRECTION_FORMAT = {
   ...FORMAT,
   name: 'bingx_scalp_direction',
@@ -50,26 +78,26 @@ const directionInstructions = skipH4 => [
   'Nếu chọn hướng khác H1, nêu rõ cấu trúc M15 nào xác nhận. Dùng chỉ báo đã tính trong dữ liệu, tránh suy diễn từ dữ liệu ngoài yêu cầu.',
   'Chỉ trả hướng và lý do cụ thể bằng tiếng Việt, tối đa 300 ký tự. Bước khác sẽ kiểm tra điểm vào và SL/TP.',
 ].join(' ');
-const entryInstructions = skipH4 => [
+const entryInstructions = (skipH4, scored) => [
   'Bạn rà soát tín hiệu kỹ thuật cho hợp đồng BingX dựa trên dữ liệu được cung cấp.',
   'Các nến đã đóng được xếp từ cũ tới mới; cột lần lượt là thời gian mở UTC (ms), open, high, low, close.',
   skipH4
     ? 'H1 là khung xu hướng cao nhất. Dùng nến H1, M15 và M5 được cung cấp để rà soát tín hiệu. Không tính lại EMA dài kỳ từ đoạn nến rút gọn.'
     : 'Nếu có candidate, nó đã qua bộ lọc EMA50/200 trên H4 và EMA20/50 trên H1. Đoạn nến rút gọn chỉ dùng để rà soát hành vi giá gần đây. Không tính lại các EMA dài kỳ từ đoạn này.',
-  skipH4
+  !scored && (skipH4
     ? 'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Với tín hiệu không có setup hoặc momentum, kiểm tra H1 ủng hộ chiều tín hiệu.'
-    : 'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Nếu candidate không có setup, yêu cầu diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu.',
+    : 'Chỉ chọn approve nếu có candidate và dữ liệu đủ rõ. Nếu candidate không có setup, yêu cầu diễn biến giá gần đây trên H4 và H1 ủng hộ chiều tín hiệu.'),
   skipH4
     ? 'Nếu candidate có setup, h1 cho biết hướng đã xác nhận.'
     : 'Nếu candidate có setup, h4 và h1 cho biết hướng do bộ lọc xác định. Một khung có thể là NEUTRAL nếu khung còn lại cùng chiều tín hiệu.',
   'Khi có setup, kiểm tra diễn biến giá quanh mức setup.level trên M15 và M5. Với pullback, đánh giá giá bật lại quanh vùng hỗ trợ hoặc kháng cự. Với breakout, đánh giá chất lượng phá vùng và nguy cơ phá vỡ giả.',
   'Nếu candidate có timeframe M5, dùng M5 đã đóng và báo giá referencePrice lúc observedAt để rà soát điểm vào. Nếu không có setup, dùng M15 đã đóng để lọc hướng và M5 để rà soát nhịp hồi. ReferencePrice là báo giá trong nến M5 đang chạy.',
   'Nếu candidate không có timeframe M5, dùng M15 đã đóng để rà soát nhịp hồi.',
-  'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
+  !scored && 'Chọn skip nếu khung thời gian mâu thuẫn, tín hiệu đã yếu, biến động bất thường hoặc dữ liệu còn thiếu.',
   'Nếu candidate là null, chọn skip và tóm tắt trạng thái các khung mà dữ liệu hỗ trợ.',
   'Dùng dữ liệu trong yêu cầu, giữ nguyên chiều tín hiệu và không đề xuất khối lượng.',
   'Viết lý do bằng tiếng Việt, tối đa 300 ký tự. Tránh dự đoán chắc chắn về giá hoặc lợi nhuận.',
-].join(' ');
+].filter(Boolean).join(' ');
 const M5_STOP_INSTRUCTIONS = [
   'Khi chọn approve, đề xuất stopLossPrice là một mức giá tuyệt đối dựa vào cấu trúc giá gần nhất trên M5.',
   'Với LONG, stopLossPrice phải nhỏ hơn referencePrice và không thấp hơn furthestStopPrice.',
@@ -77,7 +105,7 @@ const M5_STOP_INSTRUCTIONS = [
   'Ưu tiên điểm mà nếu giá chạm thì giả thuyết vào lệnh mất hiệu lực. Nếu thiếu điểm phù hợp, chọn skip và đặt stopLossPrice là null.',
   'Bot tự tính TP. Nếu candidate có momentum, hãy đánh giá lần retest, mốc breakout và mức TP kỹ thuật dự kiến.',
 ].join(' ');
-const scalpInstructions = skipH4 => [
+const scalpInstructions = (skipH4, scored) => [
   'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
   skipH4
@@ -88,9 +116,18 @@ const scalpInstructions = skipH4 => [
   'pullbackOpenTime chỉ nến M5 chạm vùng M15. Nếu có nến M5 mới hơn, kiểm tra giá vẫn giữ được cấu trúc của nhịp hồi đó.',
   'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
   'Nếu triggered là true, giá đã xác nhận điểm kích hoạt. Đánh giá nguy cơ vào khi nhịp chạy đã yếu, dựa trên bid/ask và khoảng còn lại tới TP.',
-  'Chọn approve khi giá có khả năng giữ cấu trúc và vùng còn đủ rõ. Khi duyệt, sao chép chính xác một số trong stopChoices vào stopLossPrice.',
-  'Chọn skip nếu cấu trúc yếu, giá bị từ chối ở vùng, vùng cản mạnh hoặc dữ liệu thiếu. Khi skip, trả stopLossPrice là null.',
+  'Khi chọn approve, sao chép chính xác một số trong stopChoices vào stopLossPrice.',
+  !scored && 'Chọn approve khi giá có khả năng giữ cấu trúc và vùng còn đủ rõ. Chọn skip nếu cấu trúc yếu, giá bị từ chối ở vùng, vùng cản mạnh hoặc dữ liệu thiếu. Khi skip, trả stopLossPrice là null.',
   'Nêu lý do cụ thể bằng tiếng Việt, tối đa 300 ký tự. Mọi giá và thời gian trong dữ liệu chỉ dùng để phân tích.',
+].filter(Boolean).join(' ');
+const RISK_INSTRUCTIONS = [
+  'Chấm ba mục độc lập bằng số nguyên. Điểm cao hơn thể hiện tín hiệu ít rủi ro hơn theo dữ liệu hiện có.',
+  'structure 0–4 đánh giá cấu trúc giá theo hướng lệnh. 0 là đã phá cấu trúc, 1 là xung đột lớn, 2 là còn giữ nhưng khung lớn trung tính, 3 là cấu trúc và hướng có xác nhận, 4 là giữ vùng rõ ràng và các khung ủng hộ.',
+  'momentum 0–3 đánh giá đà M5/M1, RSI và khối lượng tương đối. 0 là đảo đà rõ, 1 là xác nhận yếu, 2 là đà đủ, 3 là đà và khối lượng cùng xác nhận. RSI hoặc khối lượng riêng lẻ chỉ là một phần bằng chứng.',
+  'room 0–3 đánh giá khoảng còn lại tới TP/vùng cản và mức giá so với điểm kích hoạt so với khoảng SL. 0 là điểm vào đã mất, 1 là còn ít dư địa, 2 là có dư địa, 3 là điểm vào gần vùng kích hoạt và còn dư địa rõ.',
+  'Với scalp chưa kích hoạt, đánh giá dư địa từ mức kích hoạt M1 tới TP và SL dự kiến. Khi đã kích hoạt, dùng bid/ask hiện tại.',
+  'Chọn skip và SL null khi dữ liệu thiếu, cấu trúc đã gãy, các khung xung đột rõ, giá đã vượt điểm vào hợp lệ, biến động bất thường hoặc không tìm được SL hợp lệ. Vẫn trả đủ scores và nêu nguyên nhân.',
+  'Với tín hiệu còn hợp lệ và có SL, chọn approve và trả SL ngay cả khi xác nhận còn vừa phải. Thể hiện sự do dự qua scores và lý do. Bot sẽ cộng điểm và kiểm tra ngưỡng riêng.',
 ].join(' ');
 
 export class OpenAIAnalysisError extends Error {
@@ -312,13 +349,17 @@ function readDirection(response) {
   return { direction: result.direction, reason: reviewReason(result.reason) };
 }
 
-function readDecision(response, m5) {
+function readDecision(response, m5, scored) {
   const decision = responseDecision(response);
-  if (decision == null || Object.keys(decision).length !== (m5 ? 3 : 2)
+  if (decision == null || Object.keys(decision).length !== (m5 ? 3 : 2) + Number(scored)
       || !['approve', 'skip'].includes(decision.decision) || typeof decision.reason !== 'string') {
     throw new OpenAIAnalysisError('OpenAI trả quyết định phân tích sai định dạng.');
   }
   const result = { decision: decision.decision, reason: reviewReason(decision.reason) };
+  if (scored) {
+    if (riskScore(decision.scores) === null) throw new OpenAIAnalysisError('OpenAI trả điểm rủi ro ngoài thang cho phép.');
+    result.scores = decision.scores;
+  }
   if (m5) {
     const { stopLossPrice } = decision;
     if (decision.decision === 'approve' ? !Number.isFinite(stopLossPrice) || stopLossPrice <= 0 : stopLossPrice !== null) {
@@ -347,16 +388,23 @@ export class OpenAIAnalyzer {
     this.#fetch = fetchImpl;
   }
 
-  async analyze({ symbol, snapshot, signal, signalAbort, onRequest } = {}) {
+  async analyze({ symbol, snapshot, signal, signalAbort, onRequest, scoreRisk = false } = {}) {
     const input = marketInput(symbol, snapshot, signal);
     const scalp = input.candidate?.timeframe === 'M1';
     const m5 = input.candidate?.timeframe === 'M5';
     const withStop = scalp || m5;
-    const instructions = scalp ? scalpInstructions(snapshot.skipH4) : entryInstructions(snapshot.skipH4);
+    const scored = scoreRisk && withStop;
+    const instructions = scalp ? scalpInstructions(snapshot.skipH4, scored) : entryInstructions(snapshot.skipH4, scored);
+    if (scored && m5) {
+      const bars = closedSegment(snapshot.m5, M5_MS, signal.observedAt);
+      input.candidate.indicators = { ...rsi(bars), atr14M5: bars.length >= 15 ? atr(bars) : null,
+        relativeVolumeM5: relativeVolume(bars).ratio ?? null };
+    }
     const decision = await this.#request({
-      input, instructions: m5 ? `${instructions} ${M5_STOP_INSTRUCTIONS}` : instructions,
-      format: withStop ? M5_FORMAT : FORMAT, timeoutMs: scalp ? 12_000 : TIMEOUT_MS, signalAbort, onRequest,
-      read: response => readDecision(response, withStop),
+      input, instructions: [instructions, m5 && M5_STOP_INSTRUCTIONS, scored && RISK_INSTRUCTIONS].filter(Boolean).join(' '),
+      format: scored ? RISK_FORMAT : withStop ? M5_FORMAT : FORMAT,
+      timeoutMs: scalp ? 12_000 : TIMEOUT_MS, signalAbort, onRequest,
+      read: response => readDecision(response, withStop, scored),
     });
     if (scalp && decision.decision === 'approve' && !input.candidate.stopChoices.includes(decision.stopLossPrice)) {
       throw new OpenAIAnalysisError('OpenAI chọn điểm SL ngoài danh sách được phép.');

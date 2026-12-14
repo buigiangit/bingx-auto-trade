@@ -48,7 +48,11 @@ Blueprint bật `BINGX_M15_NEUTRAL_ENTRY=true` cho `combined`. Nếu H1 trung t�
 
 Blueprint bật `BINGX_AI_RANK_OBSERVE=true` để đo các điểm vào bị AI bỏ qua trong `LIVE combined` cho BTC-USDT. Tìm `AI_RANK_BOOK_READY` trong Render Logs để xác nhận đã nhận bid/ask từ BingX. `AI_RANK_OPEN` ghi lý do, điểm Rank 0–100 theo mẫu lịch sử và EV sau chi phí theo bp (1 bp = 0,01%). `AI_RANK_RESULT` ghi TP, SL, TIME sau 15 phút hoặc DATA_GAP nếu mất dữ liệu. Rank và EV để trống khi mô hình hết hạn sau 30 ngày hoặc chưa học nhánh đó, kể cả nhánh probability.
 
-Với `AI_DIRECTION_WAIT`, mẫu chỉ xuất hiện khi scalp theo H1 đã tới điểm kích hoạt và dùng SL/TP kỹ thuật. Với `AI_SKIP`, bot mô phỏng kế hoạch có SL kỹ thuật từ tín hiệu đã tới AI. Bộ đo dùng bid/ask thực và giả định phí, trượt giá mỗi loại 5 bp mỗi chiều. Các kết quả được ghi độc lập theo tín hiệu và dùng cho nghiên cứu. Trường hợp worker tắt đột ngột có thể để lại bản ghi mở thiếu kết quả. Bộ đo không gửi lệnh BingX hoặc tin Telegram.
+Với `AI_DIRECTION_WAIT`, mẫu chỉ xuất hiện khi scalp theo H1 đã tới điểm kích hoạt và dùng SL/TP kỹ thuật. Với `AI_SKIP` và `AI_SCORE_LOW`, bot mô phỏng kế hoạch có SL kỹ thuật từ tín hiệu đã tới AI. Bộ đo dùng bid/ask thực và giả định phí, trượt giá mỗi loại 5 bp mỗi chiều. Các kết quả được ghi độc lập theo tín hiệu và dùng cho nghiên cứu. Trường hợp worker tắt đột ngột có thể để lại bản ghi mở thiếu kết quả. Bộ đo không gửi lệnh BingX hoặc tin Telegram.
+
+Worker `LIVE combined` mặc định xét vào lệnh từ **8/10**. Để chỉnh, mở **Render → bingx-ai-bot → Environment** và thêm `BINGX_AI_MIN_SCORE` với giá trị số nguyên từ `0` đến `10`. Lưu và triển khai lại. Mức `7` xét thêm ứng viên đạt 7 điểm, mức `9` chỉ xét từ 9 điểm. VST combined dùng thang điểm này khi đặt cùng biến.
+
+Bot cộng cấu trúc giá (0–4), động lượng (0–3) và dư địa đến TP/vùng cản (0–3) từ phản hồi AI. Đây là điểm chất lượng tín hiệu, khác với Rank lịch sử trong log giả lập. Log `AI_APPROVE`, `AI_SKIP` và `AI_SCORE_LOW` ghi điểm thành phần và ngưỡng để truy vết. Các lượt AI từ chối, cấu trúc hoặc dư địa được chấm 0, SL không hợp lệ, tín hiệu hết hạn và kiểm tra chi phí thất bại đều chặn lệnh. Nếu nhập sai biến, bot vẫn đối soát vị thế đang mở và tạm dừng lệnh mới.
 
 Trong Logs, `m15_neutral` xuất hiện ở dòng khởi động. `COMBINED_ORDER` ghi tên nhánh nếu bot chọn gửi lệnh. `COMBINED_M5_HISTORY` báo số nến M5 đã đóng liên tục. `COMBINED_SPREAD` ghi chênh lệch bid/ask thực tế và ngưỡng cho phép.
 
