@@ -1,4 +1,4 @@
-import { atr, closedSegment, ema, trend, H1_MS, H4_MS, M1_MS, M5_MS, M15_MS,
+import { atr, closedSegment, ema, spreadLimit, trend, H1_MS, H4_MS, M1_MS, M5_MS, M15_MS,
   MIN_H1_CANDLES, MIN_H4_CANDLES, MIN_M15_CANDLES } from './strategy.mjs';
 
 export const SCALP_APPROVAL_MS = 120_000;
@@ -53,7 +53,8 @@ export function relativeVolume(candles) {
 }
 
 /** Find a pullback from closed candles. Only the bid/ask can activate it. */
-export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask, timestamp }, sideOverride) {
+export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask, timestamp },
+  sideOverride, spreadMultiplier = 1) {
   if (sideOverride !== undefined && !['LONG', 'SHORT'].includes(sideOverride)) throw new RangeError('Hướng scalp không hợp lệ.');
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(bid)
       || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
@@ -82,7 +83,7 @@ export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask
   const m15Atr = atr(m15Bars);
   if (!(m5Atr > 0 && m15Atr > 0)) return waiting('SCALP_ATR', 'Chưa tính được ATR M5 và M15.');
   const spread = ask - bid;
-  if (spread > Math.min(0.1 * m5Atr, 0.0005 * ((ask + bid) / 2))) {
+  if (spread > spreadLimit(m5Atr, bid, ask, spreadMultiplier)) {
     return waiting('SCALP_SPREAD', `Bid/ask đang giãn ${display(spread)} USDT.`);
   }
 
@@ -150,7 +151,8 @@ export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask
   };
 }
 
-export function inspectM15Neutral(snapshot, quote, h1Assessment = inspectScalp(snapshot, quote)) {
+export function inspectM15Neutral(snapshot, quote, h1Assessment, spreadMultiplier = 1) {
+  h1Assessment ??= inspectScalp(snapshot, quote, undefined, spreadMultiplier);
   if (['SCALP_HISTORY', 'SCALP_QUOTE'].includes(h1Assessment.code)) return h1Assessment;
   if (h1Assessment.code !== 'SCALP_H1') {
     return waiting('M15_NEUTRAL_H1', 'Nhánh M15 chỉ xét khi H1 chưa rõ hướng.');
@@ -161,7 +163,7 @@ export function inspectM15Neutral(snapshot, quote, h1Assessment = inspectScalp(s
   }
   const side = trend(history, 20, 50);
   if (!side) return waiting('M15_NEUTRAL_TREND', 'M15 chưa xác định được hướng theo EMA20/50.');
-  const assessment = inspectScalp(snapshot, quote, side);
+  const assessment = inspectScalp(snapshot, quote, side, spreadMultiplier);
   if (assessment.signal) assessment.signal.scalp.directionSource = 'M15';
   return assessment;
 }

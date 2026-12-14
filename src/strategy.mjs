@@ -89,6 +89,11 @@ export function atr(candles) {
   return value;
 }
 
+export function spreadLimit(volatility, bid, ask, multiplier = 1) {
+  const midpoint = bid + (ask - bid) / 2;
+  return multiplier * Math.min(0.1 * volatility, 0.0005 * midpoint);
+}
+
 function protection(side, price, candles, rewardRisk) {
   const volatility = atr(candles);
   if (!Number.isFinite(volatility) || volatility <= 0) return null;

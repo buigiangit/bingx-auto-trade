@@ -1,4 +1,4 @@
-import { atr, closedSegment, trend, H1_MS, M5_MS, M15_MS, MIN_H1_CANDLES } from './strategy.mjs';
+import { atr, closedSegment, spreadLimit, trend, H1_MS, M5_MS, M15_MS, MIN_H1_CANDLES } from './strategy.mjs';
 import { relativeVolume, rsi, swingLevels } from './scalp.mjs';
 
 const MIN_SCORE = 80;
@@ -69,11 +69,13 @@ export class MomentumShadow {
   #setup;
   #notice;
   #trade;
+  #spreadMultiplier;
 
-  constructor({ log, netRatio, trade = false }) {
+  constructor({ log, netRatio, trade = false, spreadMultiplier = 1 }) {
     this.#log = log;
     this.#netRatio = netRatio;
     this.#trade = trade;
+    this.#spreadMultiplier = spreadMultiplier;
   }
 
   observe(snapshot, quote) {
@@ -138,7 +140,7 @@ export class MomentumShadow {
     if (timestamp <= confirmedAt || timestamp >= expiresAt || direction * (market - boundary) < RECLAIM_ATR * volatility) {
       return { code: 'RECHECK', reason: 'Giá chưa giữ lại mốc breakout hoặc tín hiệu đã hết hạn.' };
     }
-    if (ask - bid > Math.min(0.1 * volatility, 0.0005 * ((ask + bid) / 2))) {
+    if (ask - bid > spreadLimit(volatility, bid, ask, this.#spreadMultiplier)) {
       return { code: 'SPREAD', reason: 'Spread đang rộng.' };
     }
     if (direction * (entry - boundary) > MAX_CHASE_ATR * volatility) {
