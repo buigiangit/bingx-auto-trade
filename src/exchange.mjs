@@ -4,7 +4,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { OpenAIAnalysisError } from './ai.mjs';
 import { BingXError } from './bingx.mjs';
 import { MomentumShadow } from './momentum-shadow.mjs';
-import { inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
+import { inspectM15Neutral, inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
 import { assessProbability, formatProbability, PROBABILITY_HORIZON_MS, validProbabilityModel } from './scalp-probability.mjs';
 import { StateFile } from './state.mjs';
 import { atr, closedSegment, ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
@@ -29,17 +29,25 @@ const ESTIMATED_SLIPPAGE_BPS = 5n;
 const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
-const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early'];
+const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early', 'm15_neutral'];
 
 function midpoint({ bid, ask, timestamp }) {
   return { price: bid + (ask - bid) / 2, timestamp };
 }
 
-function spreadOk(snapshot, quote) {
-  const candles = closedSegment(snapshot.m5, M5_MS, quote.timestamp);
-  if (candles.length < 15) return false;
+function combinedSpreadIssue(snapshot, quote) {
+  const candles = closedSegment(snapshot.m5 ?? [], M5_MS, quote.timestamp);
+  if (candles.length < 15) {
+    return `[COMBINED_M5_HISTORY] Cần 15 nến M5 đã đóng liên tục để tính ATR. Hiện có ${candles.length}.`;
+  }
   const range = atr(candles);
-  return range > 0 && quote.ask - quote.bid <= Math.min(0.1 * range, 0.0005 * midpoint(quote).price);
+  if (!(range > 0)) return '[COMBINED_ATR] ATR M5 chưa hợp lệ.';
+  const spread = quote.ask - quote.bid;
+  const limit = Math.min(0.1 * range, 0.0005 * midpoint(quote).price);
+  if (spread > limit) {
+    return `[COMBINED_SPREAD] Chênh lệch bid/ask ${Number(spread.toPrecision(6))} vượt ngưỡng ${Number(limit.toPrecision(6))} USDT.`;
+  }
+  return null;
 }
 
 function favorableMove(snapshot, side, time) {
@@ -376,10 +384,11 @@ export class ExchangeTrader {
   #probabilityModel;
   #probabilityLogKey;
   #skipH4;
+  #useM15Neutral;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
     entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
-    probabilityModel, skipH4 = false }) {
+    probabilityModel, skipH4 = false, useM15Neutral = false }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
@@ -391,6 +400,7 @@ export class ExchangeTrader {
         || (momentumLog !== undefined && (typeof momentumLog !== 'function' || !hasScalp))
         || (probabilityModel !== undefined && (entryMode !== 'combined' || !validProbabilityModel(probabilityModel)))
         || typeof skipH4 !== 'boolean' || (skipH4 && !intrabar)
+        || typeof useM15Neutral !== 'boolean' || (useM15Neutral && entryMode !== 'combined')
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
         || (priceFeed && (client.mode !== 'live' || !intrabar))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
@@ -410,6 +420,7 @@ export class ExchangeTrader {
     this.#onFill = onFill;
     this.#probabilityModel = probabilityModel;
     this.#skipH4 = skipH4;
+    this.#useM15Neutral = useM15Neutral;
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
@@ -779,18 +790,21 @@ export class ExchangeTrader {
     }
     if (!currentQuote(this.#client.now(), quote.timestamp)) quote = await this.#quote(true);
     const momentum = this.#momentum.observe(snapshot, quote);
-    if (!spreadOk(snapshot, quote)) return '[COMBINED_SPREAD] Spread đang rộng hoặc thiếu nến M5 để tính ATR.';
+    const spreadIssue = combinedSpreadIssue(snapshot, quote);
+    if (spreadIssue) return spreadIssue;
 
     const scalp = directionMessage ? null : inspectScalp(snapshot, quote, sideOverride);
+    const useProbability = this.#probabilityModel?.symbol === this.#symbol;
+    const h1Scalp = this.#directionFilter && (useProbability || this.#useM15Neutral)
+      ? inspectScalp(snapshot, quote) : scalp;
     const current = midpoint(quote);
     const strict = inspectM5(snapshot, current, this.#rewardRisk, 'strict');
     const early = inspectM5(snapshot, current, this.#rewardRisk, 'early');
     const previous = this.#state.intent;
     const ready = [];
-    if (this.#probabilityModel?.symbol === this.#symbol) {
-      const setup = this.#directionFilter ? inspectScalp(snapshot, quote) : scalp;
-      if (setup?.triggered) {
-        const { signal } = setup;
+    if (useProbability) {
+      if (h1Scalp?.triggered) {
+        const { signal } = h1Scalp;
         const result = this.#scoreProbability(signal, quote);
         const logKey = `${signal.candleTime}:${signal.side}:${result.reason}`;
         if (logKey !== this.#probabilityLogKey) {
@@ -819,10 +833,26 @@ export class ExchangeTrader {
         ready.push({ name, signal: assessment.signal, run: () => this.#indicatorCycle(snapshot, assessment, name) });
       }
     }
-    const candidates = ready.filter(({ signal }) => (!previous || signal.candleTime > previous.candleTime)
-      && currentSignal(this.#client.now(), signal));
+    const readyNow = signal => (!previous || signal.candleTime > previous.candleTime)
+      && currentSignal(this.#client.now(), signal);
+    const candidates = ready.filter(({ signal }) => readyNow(signal));
     if (new Set(candidates.map(({ signal }) => signal.side)).size > 1) {
       return `[COMBINED_CONFLICT] Tín hiệu ngược hướng. ${candidates.map(({ name, signal }) => `${name} ${signal.side}`).join(' · ')}`;
+    }
+    let neutralStatus;
+    if (this.#useM15Neutral) {
+      const neutral = inspectM15Neutral(snapshot, quote, h1Scalp);
+      neutralStatus = neutral.code ?? 'WAIT_M1';
+      if (neutral.triggered) {
+        const { signal } = neutral;
+        if (!readyNow(signal)) neutralStatus = 'DUPLICATE_OR_EXPIRED';
+        else if (candidates.length && candidates[0].signal.side !== signal.side) neutralStatus = 'OPPOSITE';
+        else {
+          neutralStatus = 'READY';
+          candidates.push({ name: 'm15_neutral', signal,
+            run: () => this.#scalpCycle(snapshot, quote, undefined, 'm15_neutral') });
+        }
+      }
     }
     const decisions = [];
     for (const { name, run } of candidates) {
@@ -832,8 +862,9 @@ export class ExchangeTrader {
     }
     const scalpWait = scalp && !scalp.triggered ? await this.#scalpCycle(snapshot, quote, sideOverride) : null;
     if (scalp?.signal && scalpWait) decisions.push(`scalp ${scalpWait}`);
-    return decisions.length ? `[COMBINED_WAIT] ${decisions.join(' · ')}`
+    const base = decisions.length ? `[COMBINED_WAIT] ${decisions.join(' · ')}`
       : `[COMBINED_SCAN] scalp ${directionMessage ?? scalp?.code ?? 'WAIT'} · momentum ${momentum ? 'READY' : 'WAIT'} · strict ${strict.code ?? 'READY'} · early ${early.code ?? 'READY'}`;
+    return neutralStatus && neutralStatus !== 'READY' ? `${base} · m15_neutral ${neutralStatus}` : base;
   }
 
   async #indicatorCycle(snapshot, assessment, entryMode) {
@@ -927,7 +958,9 @@ export class ExchangeTrader {
   }
 
   async #scalpCycle(snapshot, quote, sideOverride, entryCase = 'scalp') {
-    const assessment = inspectScalp(snapshot, quote, sideOverride);
+    const inspect = entryCase === 'm15_neutral' ? inspectM15Neutral
+      : (data, book) => inspectScalp(data, book, sideOverride);
+    const assessment = inspect(snapshot, quote);
     if (assessment.reason) {
       const review = this.#reviews.get(entryCase);
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
@@ -941,7 +974,7 @@ export class ExchangeTrader {
     let { signal } = assessment;
     if (this.#entryMode === 'combined') {
       signal = { ...signal, entryCase,
-        ...(entryCase === 'scalp' ? { takeMove: favorableMove(snapshot, signal.side, signal.observedAt) } : {}) };
+        ...(entryCase !== 'probability' ? { takeMove: favorableMove(snapshot, signal.side, signal.observedAt) } : {}) };
     }
     const fingerprint = hash(JSON.stringify({ candleTime: signal.candleTime, side: signal.side, scalp: signal.scalp }));
     const previous = this.#state.intent;
@@ -965,7 +998,7 @@ export class ExchangeTrader {
       const estimatedEntry = long
         ? (triggered ? quote.askUnits : trigger + spread)
         : (triggered ? quote.bidUnits : trigger - spread);
-      const stopChoices = entryCase === 'probability' ? [signal.scalp.stopPrices.at(-1)] : signal.scalp.stopPrices;
+      const stopChoices = entryCase === 'scalp' ? signal.scalp.stopPrices : [signal.scalp.stopPrices.at(-1)];
       const allowedStops = stopChoices.filter(aiStopPrice => {
         try {
           plan(this.#symbol, signal.referencePrice, { ...signal, aiStopPrice }, estimatedEntry,
@@ -993,7 +1026,7 @@ export class ExchangeTrader {
     contract ??= await this.#contract();
     await this.#client.syncClock();
     const fresh = await this.#quote(true);
-    const confirmed = inspectScalp(snapshot, fresh, sideOverride);
+    const confirmed = inspect(snapshot, fresh);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
       if (confirmed.code === 'SCALP_INVALIDATED') {
         this.#reviews.set(entryCase, { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` });
@@ -1002,6 +1035,10 @@ export class ExchangeTrader {
     }
     if (entryCase === 'probability' && confirmed.signal.scalp.pullbackOpenTime !== signal.scalp.pullbackOpenTime) {
       return '[PROBABILITY_RECHECK] Nhịp hồi đã thay đổi.';
+    }
+    if (entryCase === 'm15_neutral' && (confirmed.signal.side !== signal.side
+        || confirmed.signal.scalp.pullbackOpenTime !== signal.scalp.pullbackOpenTime)) {
+      return '[M15_NEUTRAL_RECHECK] Hướng hoặc nhịp hồi M15 đã thay đổi.';
     }
     return this.#executePlan(review.signal, signal.referencePrice, contract, fresh);
   }
@@ -1059,7 +1096,8 @@ export class ExchangeTrader {
     await this.#client.syncClock();
     const useBook = this.#entryMode === 'combined';
     const quote = await this.#quote(useBook);
-    if (useBook && !spreadOk(snapshot, quote)) return '[COMBINED_SPREAD] Spread đang rộng.';
+    const spreadIssue = useBook && combinedSpreadIssue(snapshot, quote);
+    if (spreadIssue) return spreadIssue;
     if (signal.momentum) {
       if (!this.#momentum.confirm(signal.momentum, quote)) {
         return '[MOMENTUM_RECHECK] Báo giá mới chưa giữ được mốc breakout.';

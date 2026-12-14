@@ -81,9 +81,10 @@ const scalpInstructions = skipH4 => [
   'Rà soát nhịp hồi BTC hoặc hợp đồng USDT BingX khi giá gần mức kích hoạt M1 hoặc vừa vượt trong phạm vi cho phép.',
   'Nến đã đóng xếp từ cũ tới mới theo thứ tự thời gian mở UTC (ms), open, high, low, close.',
   skipH4
-    ? 'Dùng H1 làm khung xu hướng cao nhất và kiểm tra cấu trúc M15 trước khi duyệt. Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Nếu không, H1 xác định hướng.'
+    ? 'Dùng H1 làm khung xu hướng cao nhất và kiểm tra cấu trúc M15 trước khi duyệt. Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Nếu thiếu directionSource, H1 xác định hướng.'
     : 'Nếu directionSource là AI, một lượt AI trước đã chọn hướng. Xem H4 và H1 là bối cảnh và tự kiểm tra cấu trúc M15 trước khi duyệt. Nếu không có directionSource, H1 xác định hướng và H4 là bối cảnh.',
   'Kiểm tra vùng M15 và khả năng giữ vùng trên M5. Dùng RSI14 và giá trị RSI trước đó để đọc đà, ATR14 để xem biến động, và relativeVolumeM5 của nến chạm vùng so với trung vị 20 nến trước đó.',
+  'Nếu directionSource là M15, H1 đang trung tính và hướng do EMA20/50 M15 xác định. Hãy rà soát cấu trúc M15 và điểm kích hoạt M1 theo hướng đó.',
   'pullbackOpenTime chỉ nến M5 chạm vùng M15. Nếu có nến M5 mới hơn, kiểm tra giá vẫn giữ được cấu trúc của nhịp hồi đó.',
   'Mức kích hoạt M1, vùng cản và TP đã được tính. Không đổi hướng, điểm kích hoạt, TP hoặc khối lượng.',
   'Nếu triggered là true, giá đã xác nhận điểm kích hoạt. Đánh giá nguy cơ vào khi nhịp chạy đã yếu, dựa trên bid/ask và khoảng còn lại tới TP.',
@@ -124,8 +125,10 @@ function scalpInput(symbol, snapshot, signal, latest) {
   const features = { rsi14, previousRsi14, atr14M5, atr14M15, ema20M5, ema20H1, ema50H1, relativeVolumeM5 };
   const { bid, ask } = book ?? {};
   const trends = ['LONG', 'SHORT', 'NEUTRAL'];
+  const validDirection = directionSource === 'AI' || (directionSource === 'M15' && h1 === 'NEUTRAL')
+    || (directionSource === undefined && side === h1);
   if (!['LONG', 'SHORT'].includes(side) || !trends.includes(h1) || (!snapshot.skipH4 && !trends.includes(h4))
-      || (directionSource === undefined ? side !== h1 : directionSource !== 'AI')
+      || !validDirection
       || !Number.isSafeInteger(observedAt) || observedAt < latest + M15_MS || candleTime !== observedAt - observedAt % M5_MS
       || snapshot.m1?.at(-1)?.openTime !== candleTime - M1_MS || snapshot.m5?.at(-1)?.openTime !== candleTime - M5_MS
       || ![candleTime - M5_MS, candleTime - 2 * M5_MS].includes(pullbackOpenTime)
