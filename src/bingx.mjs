@@ -172,7 +172,8 @@ export class BingXClient {
     return this.#clock.serverTime + Math.floor(performance.now() - this.#clock.midpoint);
   }
 
-  async snapshot(symbol, { includeH4 = true, includeM5 = false, includeM1 = false, reuseClock = false } = {}) {
+  async snapshot(symbol, { includeH4 = true, includeM5 = false, includeM1 = false,
+    reuseClock = false, rollingM1 = false } = {}) {
     if (typeof symbol !== 'string' || !/^[A-Z0-9]+-USDT$/.test(symbol)) {
       throw new BingXError('Cặp BingX phải có dạng BTC-USDT.');
     }
@@ -188,14 +189,16 @@ export class BingXClient {
     if (!includeM1) return { ...context, h1, m15, m5 };
     // Anchor M1 to the current M5 boundary so the approved trigger stays fixed.
     const m5Boundary = cutoff - cutoff % M5_MS;
-    const m1 = await this.#candles('1m', symbol, m5Boundary);
+    const m1 = await this.#candles('1m', symbol, rollingM1 ? cutoff : m5Boundary, rollingM1 ? ':rolling' : '');
     return { ...context, h1, m15, m5, m1 };
   }
 
-  #candles(interval, symbol, cutoff) {
+  #candles(interval, symbol, cutoff, cacheSuffix = '') {
+    const latestOpen = latestClosedOpen(cutoff, interval);
+    const key = `${symbol}:${interval}${cacheSuffix}`;
+    const cached = this.#candleCache.get(key);
+    if (cached?.latestOpen === latestOpen) return cached.candles;
     const load = this.#klineQueue.then(async () => {
-      const latestOpen = latestClosedOpen(cutoff, interval);
-      const key = `${symbol}:${interval}`;
       const cached = this.#candleCache.get(key);
       if (cached?.latestOpen === latestOpen) return cached.candles;
 
