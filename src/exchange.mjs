@@ -7,7 +7,7 @@ import { MomentumShadow } from './momentum-shadow.mjs';
 import { inspectM15Neutral, inspectScalp, SCALP_APPROVAL_MS } from './scalp.mjs';
 import { assessProbability, formatProbability, PROBABILITY_HORIZON_MS, validProbabilityModel } from './scalp-probability.mjs';
 import { StateFile } from './state.mjs';
-import { atr, closedSegment, ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS } from './strategy.mjs';
+import { atr, closedSegment, ENTRY_MODES, evaluate, inspectM5, M5_MS, M15_MS, spreadLimit } from './strategy.mjs';
 
 const SWAP = '/openApi/swap/v2';
 const ORDER = `${SWAP}/trade/order`;
@@ -30,6 +30,7 @@ const MAX_ENTRY_REASON_CHARS = 400;
 const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
 const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early', 'm15_neutral'];
+const COMBINED_SPREAD_MULTIPLIER = 1.05;
 const rankReviewCodes = new Set(['AI_SKIP', 'AI_SCORE_LOW']);
 
 function midpoint({ bid, ask, timestamp }) {
@@ -44,7 +45,7 @@ function combinedSpreadIssue(snapshot, quote) {
   const range = atr(candles);
   if (!(range > 0)) return '[COMBINED_ATR] ATR M5 chưa hợp lệ.';
   const spread = quote.ask - quote.bid;
-  const limit = Math.min(0.1 * range, 0.0005 * midpoint(quote).price);
+  const limit = spreadLimit(range, quote.bid, quote.ask, COMBINED_SPREAD_MULTIPLIER);
   if (spread > limit) {
     return `[COMBINED_SPREAD] Chênh lệch bid/ask ${Number(spread.toPrecision(6))} vượt ngưỡng ${Number(limit.toPrecision(6))} USDT.`;
   }
@@ -432,6 +433,7 @@ export class ExchangeTrader {
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
+        spreadMultiplier: entryMode === 'combined' ? COMBINED_SPREAD_MULTIPLIER : 1,
         netRatio: ({ entry, stop, target, long }) => {
         const { risk, reward } = estimatedPayoffAt(positiveUnits(entry, 'nearest'),
           positiveUnits(stop, 'nearest'), positiveUnits(target, 'nearest'), long);
@@ -804,10 +806,10 @@ export class ExchangeTrader {
     const spreadIssue = combinedSpreadIssue(snapshot, quote);
     if (spreadIssue) return spreadIssue;
 
-    const scalp = directionMessage ? null : inspectScalp(snapshot, quote, sideOverride);
+    const scalp = directionMessage ? null : inspectScalp(snapshot, quote, sideOverride, COMBINED_SPREAD_MULTIPLIER);
     const useProbability = this.#probabilityModel?.symbol === this.#symbol;
     const h1Scalp = this.#directionFilter && (useProbability || this.#useM15Neutral)
-      ? inspectScalp(snapshot, quote) : scalp;
+      ? inspectScalp(snapshot, quote, undefined, COMBINED_SPREAD_MULTIPLIER) : scalp;
     const current = midpoint(quote);
     const strict = inspectM5(snapshot, current, this.#rewardRisk, 'strict');
     const early = inspectM5(snapshot, current, this.#rewardRisk, 'early');
@@ -852,7 +854,7 @@ export class ExchangeTrader {
     }
     let neutralStatus;
     if (this.#useM15Neutral) {
-      const neutral = inspectM15Neutral(snapshot, quote, h1Scalp);
+      const neutral = inspectM15Neutral(snapshot, quote, h1Scalp, COMBINED_SPREAD_MULTIPLIER);
       neutralStatus = neutral.code ?? 'WAIT_M1';
       if (neutral.triggered) {
         const { signal } = neutral;
@@ -872,7 +874,7 @@ export class ExchangeTrader {
       decisions.push(`${name} ${result}`);
     }
     if (this.#rankObserver && directionWait && this.#client.now() < directionWait.candleTime + M15_MS) {
-      const fallback = h1Scalp ?? inspectScalp(snapshot, quote);
+      const fallback = h1Scalp ?? inspectScalp(snapshot, quote, undefined, COMBINED_SPREAD_MULTIPLIER);
       if (fallback.triggered) {
         this.#observeRank(snapshot, fallback.signal, 'scalp', 'AI_DIRECTION_WAIT', directionWait.reason);
       }
@@ -976,9 +978,10 @@ export class ExchangeTrader {
   }
 
   async #scalpCycle(snapshot, quote, sideOverride, entryCase = 'scalp') {
-    const inspect = entryCase === 'm15_neutral' ? inspectM15Neutral
-      : (data, book) => inspectScalp(data, book, sideOverride);
-    const assessment = inspect(snapshot, quote);
+    const multiplier = this.#entryMode === 'combined' ? COMBINED_SPREAD_MULTIPLIER : 1;
+    const inspect = book => entryCase === 'm15_neutral' ? inspectM15Neutral(snapshot, book, undefined, multiplier)
+      : inspectScalp(snapshot, book, sideOverride, multiplier);
+    const assessment = inspect(quote);
     if (assessment.reason) {
       const review = this.#reviews.get(entryCase);
       if (review?.approved && review.candleTime === quote.timestamp - quote.timestamp % M5_MS
@@ -1048,7 +1051,7 @@ export class ExchangeTrader {
     contract ??= await this.#contract();
     await this.#client.syncClock();
     const fresh = await this.#quote(true);
-    const confirmed = inspect(snapshot, fresh);
+    const confirmed = inspect(fresh);
     if (!confirmed.triggered || confirmed.signal.candleTime !== signal.candleTime) {
       if (confirmed.code === 'SCALP_INVALIDATED') {
         this.#reviews.set(entryCase, { ...review, approved: false, message: `[${confirmed.code}] ${confirmed.reason}` });
@@ -1077,7 +1080,9 @@ export class ExchangeTrader {
           || combinedSpreadIssue(snapshot, quote)) return;
       if (signal.scalp) {
         if (previous?.side === signal.side && previous.pullbackOpenTime === signal.scalp.pullbackOpenTime) return;
-        const current = entryCase === 'm15_neutral' ? inspectM15Neutral(snapshot, quote) : inspectScalp(snapshot, quote, sideOverride);
+        const current = entryCase === 'm15_neutral'
+          ? inspectM15Neutral(snapshot, quote, undefined, COMBINED_SPREAD_MULTIPLIER)
+          : inspectScalp(snapshot, quote, sideOverride, COMBINED_SPREAD_MULTIPLIER);
         if (!current.triggered || current.signal.side !== signal.side
             || current.signal.scalp.pullbackOpenTime !== signal.scalp.pullbackOpenTime
             || current.signal.scalp.triggerPrice !== signal.scalp.triggerPrice) return;

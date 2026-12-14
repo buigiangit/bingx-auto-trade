@@ -190,6 +190,8 @@ Sau khi lưu danh sách `BINGX_COINS` và deploy lại, tìm `BINGX_MARKETS` tro
 
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 
+Trong `combined`, mức spread cho phép bằng ngưỡng gốc nhân 1,05 để dung sai cho chênh lệch sát ngưỡng. Ngưỡng gốc là mức thấp hơn giữa 10% ATR M5 và 0,05% giá giữa bid/ask. Bot áp dụng cùng dung sai khi xét tín hiệu và kiểm tra báo giá trước khi gửi lệnh. Phí, trượt giá và tỷ lệ TP/SL tiếp tục được kiểm tra theo giá có thể khớp.
+
 Trong `scalp`, `[SCALP_ZONE]` là chờ hồi về vùng M15, `[SCALP_COST]` là TP quá gần sau khi tính phí, `[SCALP_AI]` là kết quả AI bỏ qua hoặc gặp lỗi, và `[SCALP_ARMED]` là AI đã duyệt và bot đang chờ giá kích hoạt M1.
 
 Trong **Logs**, tìm `AI_` để xem các lượt đánh giá của OpenAI trong `vst` và `live`.

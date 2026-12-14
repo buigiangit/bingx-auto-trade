@@ -715,6 +715,29 @@ test('combined reports missing M5 history separately from a wide bid/ask spread'
   }
 });
 
+test('combined scalp tolerates a slight spread excess and checks the same margin before placing an order', async t => {
+  let reviews = 0;
+  const { create, client } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter({ signal }) {
+      reviews++;
+      return { decision: 'approve', reason: 'Giá giữ được vùng.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, 1);
+  client.book.push([3.6, 0.245], [3.6, 0.251], [3.6, 0.245], [3.6, 0.245]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /SCALP_RECHECK.*Bid\/ask/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 0);
+    assert.match(await trader.cycle(), /COMBINED_SCALP.*đã xác nhận SL\/TP/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+});
+
 for (const { decision, trigger } of [
   { decision: 'AI_DIRECTION_WAIT', trigger: 3.6 }, { decision: 'AI_SKIP', trigger: 3.6 },
 ]) {
