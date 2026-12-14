@@ -43,6 +43,12 @@ export class BingXPriceFeed {
   get version() { return this.#version; }
   get disconnects() { return this.#disconnects; }
 
+  onQuote(listener) {
+    const onPrice = () => listener(this.#latest);
+    this.#events.addEventListener('price', onPrice);
+    return () => this.#events.removeEventListener('price', onPrice);
+  }
+
   start() {
     if (this.#running) return;
     this.#running = true;

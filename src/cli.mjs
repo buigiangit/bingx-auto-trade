@@ -3,6 +3,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DEFAULT_OPENAI_MODEL, OpenAIAnalyzer } from './ai.mjs';
+import { AIRankObserver } from './ai-rank.mjs';
 import { BingXClient } from './bingx.mjs';
 import { ExchangeTrader } from './exchange.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
@@ -143,7 +144,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader, priceFeed, telegram;
+  let trader, priceFeed, telegram, rankFeed, rankObserver;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -226,12 +227,17 @@ export async function run(args, {
       const creds = credentials(env);
       const client = new BingXClient({ mode, ...creds });
       if (command === 'live' && !values.once) priceFeed = new BingXPriceFeed(symbol);
+      if (priceFeed && entryMode === 'combined' && symbol === 'BTC-USDT' && ai
+          && env.BINGX_AI_RANK_OBSERVE?.trim() === 'true') {
+        rankFeed = new BingXPriceFeed(symbol, { stream: 'bookTicker' });
+        rankObserver = new AIRankObserver({ feed: rankFeed, log });
+      }
       telegram = makeTelegramNotifier({ env, statePath, log });
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
         priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
-        probabilityModel, skipH4, useM15Neutral,
+        probabilityModel, skipH4, useM15Neutral, rankObserver,
         momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
           ? log : undefined,
       });
@@ -251,11 +257,13 @@ export async function run(args, {
         }
       }
       priceFeed?.start();
+      rankFeed?.start();
       cycle = async () => logCycle(await trader.cycle());
     }
 
     const entryDetails = [entryMode !== 'strict' && `entry ${entryMode}`, useAiDirection && 'AI chọn hướng',
-      probabilityModel && 'probability', skipH4 && 'bỏ H4', useM15Neutral && 'm15_neutral'].filter(Boolean);
+      probabilityModel && 'probability', skipH4 && 'bỏ H4', useM15Neutral && 'm15_neutral',
+      rankObserver && 'AI Rank giả lập'].filter(Boolean);
     log([`${command.toUpperCase()} ${symbol}`, ...(ai ? [`AI ${ai.model}`] : []), ...entryDetails, statePath].join(' · '));
     while (!signal.aborted) {
       const priceVersion = priceFeed?.version;
@@ -282,6 +290,8 @@ export async function run(args, {
     err(error.message);
     return 1;
   } finally {
+    rankObserver?.close();
+    rankFeed?.close();
     priceFeed?.close();
     try { await trader?.close(); } finally { await telegram?.close(); }
   }

@@ -33,3 +33,5 @@ services:
         value: "true"
       - key: BINGX_M15_NEUTRAL_ENTRY
         value: "true"
+      - key: BINGX_AI_RANK_OBSERVE
+        value: "true"

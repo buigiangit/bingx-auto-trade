@@ -385,10 +385,11 @@ export class ExchangeTrader {
   #probabilityLogKey;
   #skipH4;
   #useM15Neutral;
+  #rankObserver;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
     entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
-    probabilityModel, skipH4 = false, useM15Neutral = false }) {
+    probabilityModel, skipH4 = false, useM15Neutral = false, rankObserver }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
         || !Number.isFinite(rewardRisk) || rewardRisk <= 0
@@ -421,6 +422,8 @@ export class ExchangeTrader {
     this.#probabilityModel = probabilityModel;
     this.#skipH4 = skipH4;
     this.#useM15Neutral = useM15Neutral;
+    this.#rankObserver = client.mode === 'live' && entryMode === 'combined' && symbol === 'BTC-USDT'
+      ? rankObserver : undefined;
     if (momentumLog || entryMode === 'combined') {
       this.#momentumLog = momentumLog ?? (() => {});
       this.#momentum = new MomentumShadow({ log: this.#momentumLog, trade: entryMode === 'combined',
@@ -778,9 +781,11 @@ export class ExchangeTrader {
   async #combinedCycle(snapshot, quote) {
     let sideOverride;
     let directionMessage;
+    let directionWait;
     if (this.#directionFilter) {
       const bias = await this.#selectDirection(snapshot, quote);
       directionMessage = bias.message;
+      if (bias.direction === 'WAIT') directionWait = bias;
       if (!directionMessage && bias.fresh) quote = await this.#quote(true);
       if (!directionMessage && (quote.timestamp < bias.candleTime || this.#client.now() >= bias.candleTime + M15_MS
           || quote.timestamp >= bias.candleTime + M15_MS)) {
@@ -860,6 +865,12 @@ export class ExchangeTrader {
       if (this.#state.intent !== previous) return `[COMBINED_${name.toUpperCase()}] ${result}`;
       decisions.push(`${name} ${result}`);
     }
+    if (this.#rankObserver && directionWait && this.#client.now() < directionWait.candleTime + M15_MS) {
+      const fallback = h1Scalp ?? inspectScalp(snapshot, quote);
+      if (fallback.triggered) {
+        this.#observeRank(snapshot, fallback.signal, 'scalp', 'AI_DIRECTION_WAIT', directionWait.reason);
+      }
+    }
     const scalpWait = scalp && !scalp.triggered ? await this.#scalpCycle(snapshot, quote, sideOverride) : null;
     if (scalp?.signal && scalpWait) decisions.push(`scalp ${scalpWait}`);
     const base = decisions.length ? `[COMBINED_WAIT] ${decisions.join(' · ')}`
@@ -901,6 +912,7 @@ export class ExchangeTrader {
 
     const reviewedThisCycle = !review;
     review ??= await this.#reviewEntry(snapshot, signal, fingerprint, entryMode);
+    if (review.code === 'AI_SKIP') this.#observeRank(snapshot, signal, entryMode, review.code, review.message, contract);
     if (!review.approved) return review.message;
     try {
       if (!this.#maySubmit()) return `${review.message} Đã dừng trước khi ghi nhận lệnh BingX.`;
@@ -940,7 +952,7 @@ export class ExchangeTrader {
       }
       const { direction } = result;
       const code = `AI_DIRECTION_${direction}`;
-      this.#directionReview = { candleTime, direction,
+      this.#directionReview = { candleTime, direction, reason,
         ...(direction === 'WAIT' ? { message: `[${code}] ${label} · ${reason}` } : {}) };
       if (direction !== 'WAIT') this.#writeReview(code, label, reason);
       return { ...this.#directionReview, fresh: true };
@@ -1015,9 +1027,13 @@ export class ExchangeTrader {
         return '[SCALP_EXPIRED] Tín hiệu hoặc báo giá đã hết hạn trước khi gọi AI.';
       }
       review = await this.#reviewEntry(snapshot, { ...signal, allowedStops }, fingerprint, entryCase);
+      if (this.#rankObserver && review.code === 'AI_SKIP') review.shadowContract = contract;
     }
 
     if (review.fingerprint !== fingerprint) return '[SCALP_CHANGED] Cấu trúc đã thay đổi sau khi AI xem xét.';
+    if (triggered && review.code === 'AI_SKIP') {
+      this.#observeRank(snapshot, review.signal, entryCase, review.code, review.message, review.shadowContract, sideOverride);
+    }
     if (!review.approved) return `[SCALP_AI] ${review.message}`;
     if (!currentSignal(this.#client.now(), review.signal)) return '[SCALP_EXPIRED] Phê duyệt AI đã hết hạn.';
     if (!triggered) return `[SCALP_ARMED] ${review.message} Chờ giá kích hoạt M1 ở ${signal.scalp.triggerPrice}.`;
@@ -1041,6 +1057,46 @@ export class ExchangeTrader {
       return '[M15_NEUTRAL_RECHECK] Hướng hoặc nhịp hồi M15 đã thay đổi.';
     }
     return this.#executePlan(review.signal, signal.referencePrice, contract, fresh);
+  }
+
+  #observeRank(snapshot, signal, entryCase, decision, reason, contract, sideOverride) {
+    if (!this.#rankObserver) return;
+    try {
+      const quote = this.#rankObserver.quote;
+      const now = this.#client.now();
+      const previous = this.#state.intent;
+      if (!quote || !this.#maySubmit() || !currentSignal(now, signal) || !currentQuote(now, quote.timestamp)
+          || quote.timestamp < signal.candleTime || quote.timestamp >= signal.candleTime + M5_MS
+          || (previous && signal.candleTime <= previous.candleTime)
+          || combinedSpreadIssue(snapshot, quote)) return;
+      if (signal.scalp) {
+        if (previous?.side === signal.side && previous.pullbackOpenTime === signal.scalp.pullbackOpenTime) return;
+        const current = entryCase === 'm15_neutral' ? inspectM15Neutral(snapshot, quote) : inspectScalp(snapshot, quote, sideOverride);
+        if (!current.triggered || current.signal.side !== signal.side
+            || current.signal.scalp.pullbackOpenTime !== signal.scalp.pullbackOpenTime
+            || current.signal.scalp.triggerPrice !== signal.scalp.triggerPrice) return;
+      } else if (signal.momentum) {
+        if (!this.#momentum.confirm(signal.momentum, quote)) return;
+      } else {
+        const { signal: current } = inspectM5(snapshot, midpoint(quote), this.#rewardRisk, entryCase);
+        if (!current || current.side !== signal.side || current.setup?.kind !== signal.setup?.kind
+            || current.setup?.level !== signal.setup?.level) return;
+      }
+
+      const candidateStop = signal.allowedStops?.at(-1) ?? signal.scalp?.stopPrices.at(-1) ?? signal.momentum?.stop;
+      let stop = candidateStop;
+      let target = signal.scalp?.targetPrice;
+      if (contract) {
+        const price = signal.side === 'LONG' ? quote.ask : quote.bid;
+        const shadowPlan = plan(this.#symbol, signal.referencePrice, { ...signal, aiStopPrice: candidateStop },
+          positiveUnits(price), this.#notional, this.#rewardRisk, contract);
+        stop = Number(shadowPlan.stop);
+        target = Number(shadowPlan.target);
+      }
+      if (entryCase === 'probability' && !this.#scoreProbability(signal, quote, stop, target).eligible) return;
+      this.#rankObserver.observe({ side: signal.side, candleTime: signal.candleTime, entryCase,
+        decision, reason, m5: snapshot.m5, stop, target }, quote);
+    } catch { /* Simulation must not interrupt a LIVE cycle. */ }
   }
 
   #writeReview(code, label, detail) {
@@ -1084,7 +1140,7 @@ export class ExchangeTrader {
       const detail = error instanceof OpenAIAnalysisError ? `${displayReason(error.message)} ` : '';
       message = `Bộ lọc AI gặp lỗi. ${detail}Bỏ qua tín hiệu nến này.`;
     }
-    const review = { candleTime: signal.candleTime, fingerprint, approved, message, signal: approvedSignal };
+    const review = { candleTime: signal.candleTime, fingerprint, approved, code, message, signal: approvedSignal };
     this.#reviews.set(entryMode, review);
     const stop = approvedSignal.aiStopPrice === undefined ? '' : ` · SL ${approvedSignal.aiStopPrice}`;
     this.#writeReview(code, label, `${message}${stop} · ${Math.round(performance.now() - started)} ms`);
