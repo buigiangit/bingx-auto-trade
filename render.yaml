@@ -31,3 +31,5 @@ services:
         value: "true"
       - key: BINGX_SKIP_H4
         value: "true"
+      - key: BINGX_M15_NEUTRAL_ENTRY
+        value: "true"

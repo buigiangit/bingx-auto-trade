@@ -641,6 +641,80 @@ test('combined LIVE can submit a strict signal from H1 without any H4 candles', 
   }
 });
 
+test('combined can send one M15 fallback order with H1 neutral and a confirmed M1 entry', async t => {
+  const reviewed = [];
+  const orders = [];
+  let selectedStop;
+  const ai = new OpenAIAnalyzer({ apiKey: 'fixture-api-key', fetchImpl: async (_url, init) => {
+    const { candidate } = JSON.parse(JSON.parse(init.body).input);
+    assert.equal(candidate.directionSource, 'M15');
+    assert.equal(candidate.h1, 'NEUTRAL');
+    assert.equal(candidate.side, 'LONG');
+    assert.deepEqual(candidate.stopChoices, [selectedStop]);
+    return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text: JSON.stringify({
+        decision: 'approve', reason: 'M15 giữ được vùng hồi.', stopLossPrice: selectedStop,
+      }) }] }] });
+  } });
+  const { create, client, state } = makeExchange(t, {
+    mode: 'live', intrabar: true, entryMode: 'combined', skipH4: true, useM15Neutral: true,
+    async entryFilter(context) {
+      reviewed.push(context.signal.entryCase);
+      selectedStop = context.signal.scalp.stopPrices.at(-1);
+      return ai.analyze(context);
+    },
+    reviewLog: message => { if (message.includes('COMBINED_ORDER')) orders.push(message); },
+  });
+  scalpMarket(client, 1);
+  const { h4, ...fixture } = scalpSnapshot(1);
+  const earlier = candles(M15_MS, Array.from({ length: 30 }, (_, index) => 960 + index),
+    fixture.m15[0].openTime);
+  client.snapshot = async () => ({
+    ...fixture, skipH4: true, h1: snapshot(0).h1, m15: [...earlier, ...fixture.m15],
+  });
+  const trader = create();
+  try {
+    client.book.push([3.6], [3.15]);
+    assert.match(await trader.cycle(), /COMBINED_WAIT.*m15_neutral.*SCALP_RECHECK/);
+    assert.equal(client.submissions.length, 0);
+    client.book.push([3.6], [3.6]);
+    assert.match(await trader.cycle(), /COMBINED_M15_NEUTRAL.*đã xác nhận SL\/TP/);
+    assert.equal(state().intent.entryCase, 'm15_neutral');
+    assert.deepEqual(reviewed, ['m15_neutral']);
+    assert.equal(orders.length, 1);
+    assert.match(orders[0], /m15_neutral/);
+
+    client.positions = [];
+    client.orders = [];
+    assert.match(await trader.cycle(), /đã đóng/);
+    client.book.push([3.6]);
+    assert.match(await trader.cycle(), /DUPLICATE_OR_EXPIRED/);
+    assert.equal(client.submissions.length, 1);
+  } finally {
+    trader.close();
+  }
+  const restarted = create();
+  restarted.close();
+});
+
+test('combined reports missing M5 history separately from a wide bid/ask spread', async t => {
+  const { create, client } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter() { assert.fail('An invalid market should not be sent to OpenAI.'); } });
+  scalpMarket(client, 1);
+  const market = scalpSnapshot(1);
+  client.snapshot = async () => ({ ...market, m5: [] });
+  client.book.push([3.6], [3.6, 1.5]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /^\[COMBINED_M5_HISTORY\].*15 nến M5/);
+    client.snapshot = async () => market;
+    assert.match(await trader.cycle(), /^\[COMBINED_SPREAD\].*1\.5 vượt ngưỡng/);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
 test('combined LIVE waits when a ready scalp signal opposes a ready strict signal', async t => {
   const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     directionFilter: async () => ({ direction: 'SHORT', reason: 'Vùng M15 nghiêng xuống.' }),

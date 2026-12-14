@@ -149,3 +149,19 @@ export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask
     },
   };
 }
+
+export function inspectM15Neutral(snapshot, quote, h1Assessment = inspectScalp(snapshot, quote)) {
+  if (['SCALP_HISTORY', 'SCALP_QUOTE'].includes(h1Assessment.code)) return h1Assessment;
+  if (h1Assessment.code !== 'SCALP_H1') {
+    return waiting('M15_NEUTRAL_H1', 'Nhánh M15 chỉ xét khi H1 chưa rõ hướng.');
+  }
+  const history = closedSegment(snapshot.m15, M15_MS, quote.timestamp);
+  if (history.length < 50) {
+    return waiting('M15_NEUTRAL_HISTORY', 'Chờ đủ 50 nến M15 đã đóng để xét EMA20/50.');
+  }
+  const side = trend(history, 20, 50);
+  if (!side) return waiting('M15_NEUTRAL_TREND', 'M15 chưa xác định được hướng theo EMA20/50.');
+  const assessment = inspectScalp(snapshot, quote, side);
+  if (assessment.signal) assessment.signal.scalp.directionSource = 'M15';
+  return assessment;
+}

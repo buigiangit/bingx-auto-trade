@@ -42,6 +42,12 @@ Blueprint Render bật `BINGX_LIVE_COMBINED=true` để worker đã cấu hình 
 
 Blueprint đặt `BINGX_SKIP_H4=true` cho worker LIVE/VST. Với cấu hình này, bot tải H1, M15, M5 và M1 theo nhu cầu của chế độ. Strict và Early lấy hướng theo H1. Scalp dùng H1 hoặc AI chọn hướng từ H1/M15/M5 nếu bật tùy chọn AI chọn hướng. Nhánh xác suất giữ bộ điều kiện và cách tính kỳ vọng riêng. Dòng khởi động ghi `bỏ H4`. Đặt `BINGX_SKIP_H4=false` để dùng lại H4.
 
+#### Nhánh M15 khi H1 trung tính
+
+Blueprint bật `BINGX_M15_NEUTRAL_ENTRY=true` cho `combined`. Nếu H1 trung tính, bot có thể chọn hướng từ giá đóng và EMA20/50 của M15. Nhánh `m15_neutral` cần nhịp hồi đúng vùng, mức kích hoạt M1, AI duyệt SL và báo giá mới xác nhận. Nhánh được xét sau các ứng viên hiện có và chờ nếu trái hướng nhóm đó. Bot dùng chung cấu hình khối lượng, kiểm tra tỷ lệ TP/SL sau chi phí và giới hạn một lệnh mỗi nến M5.
+
+Trong Logs, `m15_neutral` xuất hiện ở dòng khởi động. `COMBINED_ORDER` ghi tên nhánh nếu bot chọn gửi lệnh. `COMBINED_M5_HISTORY` báo số nến M5 đã đóng liên tục. `COMBINED_SPREAD` ghi chênh lệch bid/ask thực tế và ngưỡng cho phép.
+
 #### Nhánh xác suất
 
 `BINGX_PROBABILITY_ENTRY=true` bật ứng viên `probability` trong `combined` cho BTC-USDT. Khi tín hiệu hồi M15 theo H1 kích hoạt, mô hình hồi quy logistic tính xác suất TP trước SL, SL trước TP hoặc hết 15 phút từ khoảng cách tới SL/TP chia cho ATR. Bot xét nhánh này trước scalp nếu kỳ vọng sau chi phí lớn hơn 3 bp và TP ròng dương. AI duyệt ứng viên với mức SL cố định đã dùng trong mô phỏng. Bot giữ TP vùng cản và tính lại kỳ vọng bằng bid/ask mới cùng mức SL/TP đã làm tròn. Các nhánh trong một vòng vẫn dùng cơ chế chờ khi xung đột hướng.
