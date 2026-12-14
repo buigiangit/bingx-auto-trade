@@ -35,6 +35,23 @@ test('LIVE combined pauses new signals for a malformed BINGX_AI_MIN_SCORE', asyn
   assert.ok(logs.some(line => line.includes('[AI_SCORE_CONFIG]') && line.includes('tạm dừng vào lệnh mới')));
 });
 
+test('a LIVE market removed from scanning exits after reconciliation without starting a new entry cycle', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bingx-removed-market-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const logs = [];
+  let marketQueries = 0;
+  const env = { OPENAI_API_KEY: 'mock-openai', BINGX_API_KEY: 'mock-bingx', BINGX_API_SECRET: 'mock-secret' };
+  const args = ['live', '--ai', '--entry-mode', 'combined', '--notional', '10', '--confirm-live-orders',
+    '--symbol', 'AAVE-USDT', '--state', join(tmp, 'live.json')];
+  const code = await run(args, {
+    env, reconcileOnly: true, signal: AbortSignal.timeout(500), err: line => logs.push(line),
+    getClient: () => ({ mode: 'live', snapshot() { marketQueries++; throw new Error('Market scan started'); } }),
+  });
+  assert.equal(code, 0);
+  assert.equal(marketQueries, 0);
+  assert.ok(logs.some(line => line.includes('[BINGX_MARKET_DRAINED] AAVE-USDT')));
+});
+
 test('vst-test confirms a fully protected test order and forwards its Telegram notification', async t => {
   const tmp = mkdtempSync(join(tmpdir(), 'vst-test-order-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));

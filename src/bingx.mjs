@@ -195,12 +195,13 @@ export class BingXClient {
   #candles(interval, symbol, cutoff) {
     const load = this.#klineQueue.then(async () => {
       const latestOpen = latestClosedOpen(cutoff, interval);
-      const cached = this.#candleCache.get(interval);
-      if (cached?.symbol === symbol && cached.latestOpen === latestOpen) return cached.candles;
+      const key = `${symbol}:${interval}`;
+      const cached = this.#candleCache.get(key);
+      if (cached?.latestOpen === latestOpen) return cached.candles;
 
       const rows = await this.#readKlines({ interval, symbol, limit: HISTORY });
       const candles = closedCandles(rows, interval, cutoff);
-      this.#candleCache.set(interval, { symbol, latestOpen, candles });
+      this.#candleCache.set(key, { latestOpen, candles });
       return candles;
     });
     this.#klineQueue = load.catch(() => {});

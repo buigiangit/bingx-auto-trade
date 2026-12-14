@@ -122,3 +122,27 @@ test('scalp snapshots anchor M1 to the M5 boundary and preserve candle volume', 
   assert.equal(snapshot.m5.at(-1).openTime, boundary - widths['5m']);
   assert.equal(snapshot.m5.at(-1).volume, 13.5);
 });
+
+test('shared snapshots keep each market candle cache independent', async () => {
+  const serverTime = 1_796_472_000_000 + 125_000;
+  const calls = [];
+  const client = new BingXClient({ fetchImpl: async url => {
+    if (url.endsWith('/server/time')) return Response.json({ code: 0, data: { serverTime } });
+    const query = new URL(url).searchParams;
+    const interval = query.get('interval');
+    const symbol = query.get('symbol');
+    const width = interval === '1h' ? 3_600_000 : 900_000;
+    const time = Math.floor(serverTime / width) * width - width;
+    const close = symbol === 'BTC-USDT' ? 50_000 : 110;
+    calls.push(`${symbol}:${interval}`);
+    return Response.json({ code: 0, data: [{ time, open: close, high: close, low: close, close, volume: 13 }] });
+  } });
+  await client.syncClock();
+  const options = { includeH4: false, reuseClock: true };
+  const [btc, aave] = await Promise.all([client.snapshot('BTC-USDT', options), client.snapshot('AAVE-USDT', options)]);
+  assert.equal(btc.m15.at(-1).close, 50_000);
+  assert.equal(aave.m15.at(-1).close, 110);
+  assert.equal((await client.snapshot('BTC-USDT', options)).h1, btc.h1);
+  assert.equal((await client.snapshot('AAVE-USDT', options)).h1, aave.h1);
+  assert.deepEqual(calls, ['BTC-USDT:1h', 'AAVE-USDT:1h', 'BTC-USDT:15m', 'AAVE-USDT:15m']);
+});
