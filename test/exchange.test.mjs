@@ -697,25 +697,23 @@ test('combined can send one M15 fallback order with H1 neutral and a confirmed M
   restarted.close();
 });
 
-test('combined reports missing M5 history separately from a wide bid/ask spread', async t => {
+test('combined still reports missing M5 history before entry evaluation', async t => {
   const { create, client } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     async entryFilter() { assert.fail('An invalid market should not be sent to OpenAI.'); } });
   scalpMarket(client, 1);
   const market = scalpSnapshot(1);
   client.snapshot = async () => ({ ...market, m5: [] });
-  client.book.push([3.6], [3.6, 1.5]);
+  client.book.push([3.6]);
   const trader = create();
   try {
     assert.match(await trader.cycle(), /^\[COMBINED_M5_HISTORY\].*15 nến M5/);
-    client.snapshot = async () => market;
-    assert.match(await trader.cycle(), /^\[COMBINED_SPREAD\].*1\.5 vượt ngưỡng/);
     assert.equal(client.submissions.length, 0);
   } finally {
     trader.close();
   }
 });
 
-test('combined scalp tolerates a slight spread excess and checks the same margin before placing an order', async t => {
+test('combined scalp accepts a wider book and still rechecks the executable price before placing an order', async t => {
   let reviews = 0;
   const { create, client } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
     async entryFilter({ signal }) {
@@ -724,10 +722,10 @@ test('combined scalp tolerates a slight spread excess and checks the same margin
     },
   });
   scalpMarket(client, 1);
-  client.book.push([3.6, 0.245], [3.6, 0.251], [3.6, 0.245], [3.6, 0.245]);
+  client.book.push([3.6, 0.35], [3.6, 1.5], [3.6, 0.35], [3.6, 0.35]);
   const trader = create();
   try {
-    assert.match(await trader.cycle(), /SCALP_RECHECK.*Bid\/ask/);
+    assert.match(await trader.cycle(), /SCALP_RECHECK.*giới hạn/);
     assert.equal(reviews, 1);
     assert.equal(client.submissions.length, 0);
     assert.match(await trader.cycle(), /COMBINED_SCALP.*đã xác nhận SL\/TP/);
@@ -738,37 +736,55 @@ test('combined scalp tolerates a slight spread excess and checks the same margin
   }
 });
 
-for (const { decision, trigger } of [
-  { decision: 'AI_DIRECTION_WAIT', trigger: 3.6 }, { decision: 'AI_SKIP', trigger: 3.6 },
-]) {
-  test(`combined observes ${decision} at a triggered scalp without sending a LIVE order`, async t => {
-    const samples = [];
-    let book;
-    const options = {
-      mode: 'live', intrabar: true, entryMode: 'combined',
-      rankObserver: { get quote() { return book; }, observe(candidate) { samples.push(candidate); } },
-      async entryFilter() {
-        assert.equal(decision, 'AI_SKIP');
-        return { decision: 'skip', reason: 'Đà chưa rõ.' };
-      },
-      ...(decision === 'AI_DIRECTION_WAIT' ? { directionFilter: async () => ({ direction: 'WAIT', reason: 'Đà chưa rõ.' }) } : {}),
-    };
-    const { create, client, state } = makeExchange(t, options);
-    scalpMarket(client, 1);
-    client.book.push([trigger, 0.10]);
-    book = { timestamp: client.time - client.quoteAge, bid: 1003.55, ask: 1003.65 };
-    const trader = create();
-    try {
-      assert.match(await trader.cycle(), new RegExp(decision === 'AI_SKIP' ? 'SCALP_AI' : decision));
-      assert.deepEqual(samples.map(({ decision, entryCase }) => [decision, entryCase]), [[decision, 'scalp']]);
-      assert.match(samples[0].reason, /Đà chưa rõ/);
-      assert.equal(state().intent, null);
-      assert.equal(client.submissions.length, 0);
-    } finally {
-      trader.close();
-    }
+test('combined observes an AI entry skip without sending a LIVE order', async t => {
+  const samples = [];
+  let book;
+  const { create, client, state } = makeExchange(t, {
+    mode: 'live', intrabar: true, entryMode: 'combined',
+    rankObserver: { get quote() { return book; }, observe(candidate) { samples.push(candidate); } },
+    async entryFilter() { return { decision: 'skip', reason: 'Đà chưa rõ.' }; },
   });
-}
+  scalpMarket(client, 1);
+  client.book.push([3.6, 0.10]);
+  book = { timestamp: client.time - client.quoteAge, bid: 1003.55, ask: 1003.65 };
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /SCALP_AI/);
+    assert.deepEqual(samples.map(({ decision, entryCase }) => [decision, entryCase]), [['AI_SKIP', 'scalp']]);
+    assert.match(samples[0].reason, /Đà chưa rõ/);
+    assert.equal(state().intent, null);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
+
+test('combined waits for publication at rollover and resumes once M5 aligns with the new book', async t => {
+  let reviews = 0;
+  const { create, client } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    async entryFilter() {
+      reviews++;
+      return { decision: 'skip', reason: 'Đà chưa rõ.' };
+    },
+  });
+  scalpMarket(client, 1);
+  const market = scalpSnapshot(1);
+  client.time = CLOSE_TIME + 1_100;
+  client.snapshot = async () => ({ ...market, m5: market.m5.slice(0, -1) });
+  client.book.push([3.6], [3.6]);
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /^\[MARKET_SYNC\].*M5 mới/);
+    assert.equal(reviews, 0);
+    client.time += 5_000;
+    client.snapshot = async () => market;
+    assert.match(await trader.cycle(), /SCALP_AI/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 0);
+  } finally {
+    trader.close();
+  }
+});
 
 test('LIVE score threshold accepts the same seven-point candidate at 7 and blocks it at 8', async t => {
   const scores = { structure: 3, momentum: 2, room: 2 };
@@ -887,7 +903,7 @@ test('combined LIVE requires momentum retest and fresh confirmation before reser
   const m15 = Array(30).fill(999);
   m15[20] = 1030;
   client.snapshot = async () => ({ ...snapshot(1), h4: snapshot(-1).h4, m5, m15: candles(M15_MS, m15) });
-  client.book.push([1.2, 0.02], [0.04, 0.02], [0.34, 0.02], [0.34, 0.02]);
+  client.book.push([1.2, 0.02], [0.04, 0.02], [0.25, 0.24], [0.25, 0.24]);
   const trader = create();
   try {
     await trader.cycle();
@@ -1197,7 +1213,7 @@ for (const { side, scenario } of [
   { side: 'LONG', scenario: 'fill' }, { side: 'SHORT', scenario: 'fill' },
   { side: 'LONG', scenario: 'recheck' }, { side: 'LONG', scenario: 'cost' },
   { side: 'LONG', scenario: 'invalid-stop' }, { side: 'LONG', scenario: 'expired' },
-  { side: 'LONG', scenario: 'spread' },
+  { side: 'LONG', scenario: 'wide-book' },
 ]) {
   test(`scalp ${side} ${scenario} uses preapproval and the executable bid or ask`, async t => {
     const direction = side === 'LONG' ? 1 : -1;
@@ -1217,28 +1233,28 @@ for (const { side, scenario } of [
       },
     });
     scalpMarket(client, direction, scenario);
-    client.book.push([3.15, scenario === 'spread' ? 0.6 : 0.1]);
+    client.book.push([3.15, scenario === 'wide-book' ? 0.35 : 0.1]);
     const trader = create();
     try {
       const first = await trader.cycle();
       assert.equal(client.submissions.length, 0);
-      assert.equal(reviews, ['cost', 'spread'].includes(scenario) ? 0 : 1);
+      assert.equal(reviews, scenario === 'cost' ? 0 : 1);
       if (scenario === 'cost') return assert.match(first, /\[SCALP_COST\]/);
-      if (scenario === 'spread') return assert.match(first, /\[SCALP_SPREAD\]/);
       if (scenario === 'invalid-stop') return assert.match(first, /SL ngoài các mức/);
       assert.match(first, /\[SCALP_ARMED\]/);
       if (scenario === 'expired') client.time += 121_000;
-      client.book.push([3.6], [scenario === 'recheck' ? 3.2 : 3.65]);
+      const spread = scenario === 'wide-book' ? 0.35 : 0.1;
+      client.book.push([3.6, spread], [scenario === 'recheck' ? 3.2 : 3.65, spread]);
       const second = await trader.cycle();
-      assert.equal(reviews, 1);
-      if (scenario === 'fill') {
+      assert.equal(reviews, scenario === 'expired' ? 2 : 1);
+      if (['fill', 'expired', 'wide-book'].includes(scenario)) {
         assert.match(second, /đã xác nhận SL\/TP/);
         assert.equal(client.submissions.length, 1);
         assert.equal(state().intent.state, 'protected');
         const take = JSON.parse(client.submissions[0].takeProfit).stopPrice;
         assert.ok(direction * (take - 1000) > 15);
       } else {
-        assert.match(second, scenario === 'expired' ? /\[SCALP_EXPIRED\]/ : /\[SCALP_RECHECK\]/);
+        assert.match(second, /\[SCALP_RECHECK\]/);
         assert.equal(client.submissions.length, 0);
         assert.equal(state().intent, null);
       }
@@ -1259,7 +1275,7 @@ for (const { side, scenario } of [
     const reviewLogs = [];
     const { create, client, state } = makeExchange(t, {
       side, intrabar: true, entryMode: 'scalp',
-      reviewLog: line => reviewLogs.push(line),
+      reviewLog: line => { if (line.startsWith('[AI_')) reviewLogs.push(line); },
       async entryFilter({ signal }, { onRequest }) {
         reviews++;
         onRequest();

@@ -30,7 +30,7 @@ Hai nến M1 đã đóng cuối nến M5 trước xác định mức kích hoạ
 
 Đặt `BINGX_SCALP_AI_DIRECTION=true` nếu muốn OpenAI chọn hướng ngay từ đầu. AI nhận nến H4, H1, M15 và M5 đã đóng cùng EMA, RSI, ATR và khối lượng tương đối, rồi trả `LONG`, `SHORT` hoặc `WAIT`. Kết quả được dùng trong nến M15 hiện tại. Khi lỗi, bot chờ ít nhất 60 giây trước khi thử lại trong cùng nến. Khi có hướng, bot mới xét vùng M15 và kích hoạt M1 theo hướng đó, sau đó vẫn cần AI duyệt điểm vào và chọn SL. Bước chọn hướng tạo thêm lượt gọi OpenAI, thường một lần mỗi nến M15 khi bot quét cơ hội.
 
-AI chọn SL từ các mức sau đỉnh hoặc đáy của nhịp hồi đã qua kiểm tra phí. TP nằm trước vùng cản M15 kế tiếp. Tỷ lệ TP/SL ước tính sau phí và trượt giá phải đạt ít nhất 1:1. `--reward-risk` áp dụng cho `strict` và `early`. Phê duyệt scalp có hiệu lực tối đa 120 giây và hết hạn khi sang nến M5 mới. Bot dùng bid để xác nhận LONG và ask để xác nhận SHORT. Giá vào được phép vượt mức kích hoạt tối đa 0,25 ATR M5. Nếu vượt quá, bot chờ giá hồi về phạm vi cho phép. Trước khi đặt lệnh, bot kiểm tra lại giá có thể khớp, spread, độ lệch so với điểm kích hoạt và tỷ lệ TP/SL sau phí.
+AI chọn SL từ các mức sau đỉnh hoặc đáy của nhịp hồi đã qua kiểm tra phí. TP nằm trước vùng cản M15 kế tiếp. Tỷ lệ TP/SL ước tính sau phí và trượt giá phải đạt ít nhất 1:1. `--reward-risk` áp dụng cho `strict` và `early`. Phê duyệt scalp có hiệu lực tối đa 120 giây và hết hạn khi sang nến M5 mới. Bot dùng bid để xác nhận LONG và ask để xác nhận SHORT. Giá vào được phép vượt mức kích hoạt tối đa 0,25 ATR M5. Nếu vượt quá, bot chờ giá hồi về phạm vi cho phép. Trước khi đặt lệnh, bot kiểm tra lại giá có thể khớp, độ lệch so với điểm kích hoạt và tỷ lệ TP/SL sau phí.
 
 ### Chạy chung các nhánh vào lệnh
 
@@ -48,13 +48,15 @@ Blueprint bật `BINGX_M15_NEUTRAL_ENTRY=true` cho `combined`. Nếu H1 trung t�
 
 Blueprint bật `BINGX_AI_RANK_OBSERVE=true` để đo các điểm vào bị AI bỏ qua trong `LIVE combined` cho BTC-USDT. Tìm `AI_RANK_BOOK_READY` trong Render Logs để xác nhận đã nhận bid/ask từ BingX. `AI_RANK_OPEN` ghi lý do, điểm Rank 0–100 theo mẫu lịch sử và EV sau chi phí theo bp (1 bp = 0,01%). `AI_RANK_RESULT` ghi TP, SL, TIME sau 15 phút hoặc DATA_GAP nếu mất dữ liệu. Rank và EV để trống khi mô hình hết hạn sau 30 ngày hoặc chưa học nhánh đó, kể cả nhánh probability.
 
-Với `AI_DIRECTION_WAIT`, mẫu chỉ xuất hiện khi scalp theo H1 đã tới điểm kích hoạt và dùng SL/TP kỹ thuật. Với `AI_SKIP` và `AI_SCORE_LOW`, bot mô phỏng kế hoạch có SL kỹ thuật từ tín hiệu đã tới AI. Bộ đo dùng bid/ask thực và giả định phí, trượt giá mỗi loại 5 bp mỗi chiều. Các kết quả được ghi độc lập theo tín hiệu và dùng cho nghiên cứu. Trường hợp worker tắt đột ngột có thể để lại bản ghi mở thiếu kết quả. Bộ đo không gửi lệnh BingX hoặc tin Telegram.
+Với `AI_SKIP` và `AI_SCORE_LOW`, bot mô phỏng kế hoạch có SL kỹ thuật từ tín hiệu đã tới bước AI duyệt điểm vào. Bộ đo dùng bid/ask thực và giả định phí, trượt giá mỗi loại 5 bp mỗi chiều. Các kết quả được ghi độc lập theo tín hiệu và dùng cho nghiên cứu. Trường hợp worker tắt đột ngột có thể để lại bản ghi mở thiếu kết quả.
 
 Worker `LIVE combined` mặc định xét vào lệnh từ **8/10**. Để chỉnh, mở **Render → bingx-ai-bot → Environment** và thêm `BINGX_AI_MIN_SCORE` với giá trị số nguyên từ `0` đến `10`. Lưu và triển khai lại. Mức `7` xét thêm ứng viên đạt 7 điểm, mức `9` chỉ xét từ 9 điểm. VST combined dùng thang điểm này khi đặt cùng biến.
 
 Bot cộng cấu trúc giá (0–4), động lượng (0–3) và dư địa đến TP/vùng cản (0–3) từ phản hồi AI. Đây là điểm chất lượng tín hiệu, khác với Rank lịch sử trong log giả lập. Log `AI_APPROVE`, `AI_SKIP` và `AI_SCORE_LOW` ghi điểm thành phần và ngưỡng để truy vết. Các lượt AI từ chối, cấu trúc hoặc dư địa được chấm 0, SL không hợp lệ, tín hiệu hết hạn và kiểm tra chi phí thất bại đều chặn lệnh. Nếu nhập sai biến, bot vẫn đối soát vị thế đang mở và tạm dừng lệnh mới.
 
-Trong Logs, `m15_neutral` xuất hiện ở dòng khởi động. `COMBINED_ORDER` ghi tên nhánh nếu bot chọn gửi lệnh. `COMBINED_M5_HISTORY` báo số nến M5 đã đóng liên tục. `COMBINED_SPREAD` ghi chênh lệch bid/ask thực tế và ngưỡng cho phép.
+Trong Logs, `m15_neutral` xuất hiện ở dòng khởi động. `COMBINED_ORDER` ghi tên nhánh nếu bot chọn gửi lệnh. `MARKET_SYNC` cho biết bot chờ nến đã đóng ở thời điểm chuyển khung. `COMBINED_M5_HISTORY` báo số nến M5 đã đóng liên tục.
+
+Khi AI chọn `WAIT` cho hướng trong `combined`, nhánh scalp dùng H1 nếu H1 có hướng rõ và vẫn chạy lượt AI riêng để duyệt điểm vào và SL. Nếu kết quả duyệt trước lúc chạm mốc đã hết hạn hoặc bỏ qua tín hiệu, bot có thể xét lại một lần khi giá chạm mốc trong cùng nến M5. Cấu trúc đã mất hiệu lực vẫn chặn lệnh.
 
 #### Nhánh xác suất
 
@@ -157,6 +159,8 @@ Lệnh `live` có thể gửi lệnh thật khi xuất hiện tín hiệu hợp 
 
 Bot live nhận báo giá công khai qua WebSocket và có thể kiểm tra lại tín hiệu sau khoảng 2 giây khi có giá mới và không vướng lệnh đang đối soát. Khi WebSocket mất kết nối hoặc chưa có giá mới, bot dùng REST. Báo giá REST mới luôn được dùng để kiểm tra lần cuối trước khi đặt lệnh. VST và vòng REST dự phòng mặc định nghỉ 10 giây. Thêm `--once` để chạy một vòng và `--poll-seconds` để đổi khoảng nghỉ mặc định. [WebSocket BingX](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-ws-market/api-reference.md)
 
+Các log `ORDER_POST`, `ORDER_ACK` và `ORDER_FILLED` lần lượt ghi lúc gửi, lúc BingX xác nhận đã nhận yêu cầu và lúc bot xác nhận lệnh khớp đủ. Dùng mã lệnh trong từng dòng để đối chiếu. `ORDER_REJECTED` cho biết BingX từ chối rõ vì số dư hoặc ký quỹ và bot đã xác nhận mã đó trống vị thế, lệnh chờ. `ORDER_POST_UNKNOWN` cho biết bot giữ mã lệnh để tiếp tục đối soát. Khi truy vấn đơn lẻ trả mã `109421`, bot tìm đúng mã lệnh trong lịch sử và kiểm tra trạng thái theo quy trình đối soát. Nếu lịch sử thiếu bằng chứng, bot giữ trạng thái chờ.
+
 Bot tính khối lượng theo giá trị vị thế trong `--notional`. Bot lọc các lệnh có tỷ lệ TP/SL sau chi phí ước tính thấp hơn 1:1, dùng giả định 5 bps phí taker và 5 bps trượt giá bất lợi cho mỗi lượt vào hoặc thoát. Mô hình chi phí chưa tính funding. Khoản lỗ thực tế phụ thuộc vào giá khớp, điểm SL và chi phí trên sàn. [Phí hợp đồng BingX](https://bingx.com/en/support/articles/360046487573)
 
 Bot chỉ mở lệnh mới khi mã hợp đồng chưa có vị thế hoặc lệnh mở. Bot dùng báo giá còn mới, làm tròn giá và khối lượng theo quy cách hợp đồng, kiểm tra mức tối thiểu và gửi lệnh Market kèm SL/TP. Nếu kết quả gửi chưa rõ, bot truy vấn lại theo mã lệnh đã lưu. Bot chặn lệnh mới khi chưa xác minh được vị thế hoặc SL/TP. Khi đó, kiểm tra log và đối chiếu lệnh, vị thế và SL/TP trên giao diện BingX.
@@ -197,7 +201,7 @@ Tìm `FAST_SHADOW`, `FAST_BOOK`, `FAST_TRADE` và `FAST_CONTEXT` trong Render Lo
 
 Trong **Logs** của VST và live, bot ghi điều kiện đầu tiên đang chặn điểm vào. Ví dụ, `[H1_DIRECTION]` cho biết H4 và H1 ngược hướng. `[M5_CROSS_LONG]` cho biết bot đang chờ giá vượt EMA20 M5 và hiển thị cả giá hiện tại lẫn mức EMA20. Khi có tín hiệu nhưng AI bỏ qua, SL sai hoặc BingX giới hạn truy vấn, log ghi lý do riêng. Các dòng liên tiếp có cùng mã điều kiện được ghi tối đa mỗi phút một lần.
 
-Trong `combined`, mức spread cho phép bằng ngưỡng gốc nhân 1,05 để dung sai cho chênh lệch sát ngưỡng. Ngưỡng gốc là mức thấp hơn giữa 10% ATR M5 và 0,05% giá giữa bid/ask. Bot áp dụng cùng dung sai khi xét tín hiệu và kiểm tra báo giá trước khi gửi lệnh. Phí, trượt giá và tỷ lệ TP/SL tiếp tục được kiểm tra theo giá có thể khớp.
+Đường đặt lệnh dùng ask làm giá vào dự kiến cho LONG và bid cho SHORT. Chênh lệch bid/ask được phản ánh trong giá thực thi và phép kiểm tra TP/SL ròng, không còn ngưỡng loại riêng theo spread.
 
 Trong `scalp`, `[SCALP_ZONE]` là chờ hồi về vùng M15, `[SCALP_COST]` là TP quá gần sau khi tính phí, `[SCALP_AI]` là kết quả AI bỏ qua hoặc gặp lỗi, và `[SCALP_ARMED]` là AI đã duyệt và bot đang chờ giá kích hoạt M1.
 

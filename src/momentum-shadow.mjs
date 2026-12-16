@@ -69,13 +69,11 @@ export class MomentumShadow {
   #setup;
   #notice;
   #trade;
-  #spreadMultiplier;
 
-  constructor({ log, netRatio, trade = false, spreadMultiplier = 1 }) {
+  constructor({ log, netRatio, trade = false }) {
     this.#log = log;
     this.#netRatio = netRatio;
     this.#trade = trade;
-    this.#spreadMultiplier = spreadMultiplier;
   }
 
   observe(snapshot, quote) {
@@ -140,7 +138,7 @@ export class MomentumShadow {
     if (timestamp <= confirmedAt || timestamp >= expiresAt || direction * (market - boundary) < RECLAIM_ATR * volatility) {
       return { code: 'RECHECK', reason: 'Giá chưa giữ lại mốc breakout hoặc tín hiệu đã hết hạn.' };
     }
-    if (ask - bid > spreadLimit(volatility, bid, ask, this.#spreadMultiplier)) {
+    if (!this.#trade && ask - bid > spreadLimit(volatility, bid, ask)) {
       return { code: 'SPREAD', reason: 'Spread đang rộng.' };
     }
     if (direction * (entry - boundary) > MAX_CHASE_ATR * volatility) {

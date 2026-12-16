@@ -146,7 +146,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader, priceFeed, telegram, rankFeed, rankObserver, impulseObserver;
+  let trader, priceFeed, telegram, rankObserver, impulseObserver;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -235,11 +235,12 @@ export async function run(args, {
       decimal(values.notional, 'notional', { exclusiveMin: true });
       const creds = credentials(env);
       const client = getClient({ mode, ...creds });
-      if (command === 'live' && !values.once && !reconcileOnly) priceFeed = new BingXPriceFeed(symbol);
+      if (command === 'live' && !values.once && !reconcileOnly) {
+        priceFeed = new BingXPriceFeed(symbol, { stream: hasScalp ? 'bookTicker' : 'lastPrice' });
+      }
       if (priceFeed && entryMode === 'combined' && symbol === 'BTC-USDT' && ai
           && env.BINGX_AI_RANK_OBSERVE?.trim() === 'true') {
-        rankFeed = new BingXPriceFeed(symbol, { stream: 'bookTicker' });
-        rankObserver = new AIRankObserver({ feed: rankFeed, log });
+        rankObserver = new AIRankObserver({ feed: priceFeed, log });
       }
       telegram = makeTelegramNotifier({ env, statePath, log });
       trader = new ExchangeTrader({
@@ -266,7 +267,6 @@ export async function run(args, {
         }
       }
       priceFeed?.start();
-      rankFeed?.start();
       if (priceFeed && entryMode === 'combined' && env.BINGX_IMPULSE_SHADOW?.trim() === 'true') {
         try {
           impulseObserver = startImpulseObserver({
@@ -326,7 +326,6 @@ export async function run(args, {
   } finally {
     try { impulseObserver?.close(); } catch (error) { err(`[FAST_ERROR] ${error.message}`); }
     rankObserver?.close();
-    rankFeed?.close();
     priceFeed?.close();
     try { await trader?.close(); } finally { await telegram?.close(); }
   }

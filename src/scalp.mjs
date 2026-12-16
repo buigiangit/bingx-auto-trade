@@ -54,7 +54,7 @@ export function relativeVolume(candles) {
 
 /** Find a pullback from closed candles. Only the bid/ask can activate it. */
 export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask, timestamp },
-  sideOverride, spreadMultiplier = 1) {
+  sideOverride, limitSpread = true) {
   if (sideOverride !== undefined && !['LONG', 'SHORT'].includes(sideOverride)) throw new RangeError('Hướng scalp không hợp lệ.');
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || !Number.isFinite(bid)
       || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
@@ -83,7 +83,7 @@ export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask
   const m15Atr = atr(m15Bars);
   if (!(m5Atr > 0 && m15Atr > 0)) return waiting('SCALP_ATR', 'Chưa tính được ATR M5 và M15.');
   const spread = ask - bid;
-  if (spread > spreadLimit(m5Atr, bid, ask, spreadMultiplier)) {
+  if (limitSpread && spread > spreadLimit(m5Atr, bid, ask)) {
     return waiting('SCALP_SPREAD', `Bid/ask đang giãn ${display(spread)} USDT.`);
   }
 
@@ -151,8 +151,8 @@ export function inspectScalp({ h4, h1, m15, m5, m1, skipH4 = false }, { bid, ask
   };
 }
 
-export function inspectM15Neutral(snapshot, quote, h1Assessment, spreadMultiplier = 1) {
-  h1Assessment ??= inspectScalp(snapshot, quote, undefined, spreadMultiplier);
+export function inspectM15Neutral(snapshot, quote, h1Assessment, limitSpread = true) {
+  h1Assessment ??= inspectScalp(snapshot, quote, undefined, limitSpread);
   if (['SCALP_HISTORY', 'SCALP_QUOTE'].includes(h1Assessment.code)) return h1Assessment;
   if (h1Assessment.code !== 'SCALP_H1') {
     return waiting('M15_NEUTRAL_H1', 'Nhánh M15 chỉ xét khi H1 chưa rõ hướng.');
@@ -163,7 +163,7 @@ export function inspectM15Neutral(snapshot, quote, h1Assessment, spreadMultiplie
   }
   const side = trend(history, 20, 50);
   if (!side) return waiting('M15_NEUTRAL_TREND', 'M15 chưa xác định được hướng theo EMA20/50.');
-  const assessment = inspectScalp(snapshot, quote, side, spreadMultiplier);
+  const assessment = inspectScalp(snapshot, quote, side, limitSpread);
   if (assessment.signal) assessment.signal.scalp.directionSource = 'M15';
   return assessment;
 }
