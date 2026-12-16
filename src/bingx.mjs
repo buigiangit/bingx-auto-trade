@@ -21,12 +21,13 @@ const CLOCK_MAX_AGE_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 
 export class BingXError extends Error {
-  constructor(message, { apiCode = null, httpStatus = null, retryAfterMs = null } = {}) {
+  constructor(message, { apiCode = null, httpStatus = null, retryAfterMs = null, missingClosedInterval = null } = {}) {
     super(message);
     this.name = 'BingXError';
     this.apiCode = apiCode;
     this.httpStatus = httpStatus;
     this.retryAfterMs = retryAfterMs;
+    this.missingClosedInterval = missingClosedInterval;
   }
 }
 
@@ -83,7 +84,8 @@ function closedCandles(rows, interval, cutoff) {
     candles.set(row.time, Object.freeze(candle));
   }
   if (!candles.has(latestClosedOpen(cutoff, interval))) {
-    throw new BingXError('BingX chưa có nến ' + interval + ' đã đóng theo giờ máy chủ.');
+    throw new BingXError('BingX chưa có nến ' + interval + ' đã đóng theo giờ máy chủ.',
+      { missingClosedInterval: interval });
   }
   return Object.freeze([...candles.values()].sort((first, second) => first.openTime - second.openTime));
 }
