@@ -33,6 +33,7 @@ const MAX_UNITS = 10n ** 20n * UNIT;
 const SYMBOL_PATTERN = /^[A-Z0-9]{1,30}-USDT$/;
 const COMBINED_CASES = ['probability', 'scalp', 'momentum', 'strict', 'early', 'm15_neutral'];
 const HISTORY_RETRY_MS = 60_000;
+const ORDER_REQUEST_GRACE_MS = 10_000;
 const rankReviewCodes = new Set(['AI_SKIP', 'AI_SCORE_LOW']);
 const DEFINITE_MARGIN_REJECTIONS = new Set([101204, 101206, 101212, 101253]);
 
@@ -177,6 +178,13 @@ function currentSignal(now, signal) {
   }
   const age = now - signal.candleTime - M15_MS;
   return age >= 0 && age <= SIGNAL_AGE_MS;
+}
+
+function orderRequestDeadline(intent) {
+  // Older strict intents may use the opening timestamp of a closed M15.
+  const signalWindow = intent.entryCase || intent.pullbackOpenTime !== undefined
+    ? M5_MS : M15_MS + SIGNAL_AGE_MS;
+  return intent.candleTime + signalWindow + ORDER_REQUEST_GRACE_MS;
 }
 
 function reviewFingerprint(snapshot, signal) {
@@ -641,10 +649,8 @@ export class ExchangeTrader {
         throw new Error(recent.message, { cause: error });
       }
 
-      // M5 intents use the candle's opening timestamp. Legacy M15 intents can
-      // be submitted up to SIGNAL_AGE_MS after that candle closes.
       const startTime = intent.candleTime;
-      const endTime = Math.min(now, startTime + M15_MS + SIGNAL_AGE_MS + QUOTE_AGE_MS);
+      const endTime = Math.min(now, orderRequestDeadline(intent));
       let orders;
       try {
         orders = rows(await this.#client.signedGet(ORDER_HISTORY, { symbol: this.#symbol, startTime, endTime, limit: 500 }), 'orders');
@@ -660,14 +666,38 @@ export class ExchangeTrader {
           `Tìm thấy mã lệnh trong lịch sử · ${displayReason(matches[0].status)}.`);
         return matches[0];
       }
-      const message = 'BingX 109421. Chưa tìm thấy đúng mã lệnh trong lịch sử. Bot tiếp tục đối soát.';
+      const message = matches.length === 0
+        ? 'BingX 109421. Chưa tìm thấy đúng mã lệnh trong lịch sử.'
+        : 'BingX 109421. Lịch sử trả nhiều bản ghi cùng mã lệnh. Bot tiếp tục đối soát.';
       this.#unmatchedHistory = { clientId: intent.clientId, at: now, message };
+      if (matches.length === 0) return null;
       throw new Error(message, { cause: error });
     }
   }
 
+  async #releaseUnlistedOrder(intent) {
+    const missing = this.#unmatchedHistory.message;
+    if (this.#client.now() < orderRequestDeadline(intent) || intent.probabilityExitReserved) {
+      throw new Error(`${missing} Bot tiếp tục đối soát yêu cầu đang chờ.`);
+    }
+    try {
+      await this.#checkFlatAccount();
+      await pause(FLAT_RECHECK_MS);
+      await this.#checkFlatAccount();
+    } catch (error) {
+      throw new Error(`${missing} ${error.message}`, { cause: error });
+    }
+    this.#save({ ...intent, state: 'complete' });
+    this.#unmatchedHistory = undefined;
+    const label = `${this.#mode} ${this.#symbol} ${intent.clientId}`;
+    const detail = 'Lịch sử chưa có mã lệnh. BingX xác nhận hai lần không có vị thế hoặc lệnh mở. Bot tiếp tục quét tín hiệu mới.';
+    this.#writeReview('ORDER_RESUMED_FLAT', label, detail);
+    return `[ORDER_RESUMED_FLAT] ${label} · ${detail}`;
+  }
+
   async #verifyOrder(intent) {
     const order = await this.#findOrder(intent);
+    if (order === null) return this.#releaseUnlistedOrder(intent);
     const expected = orderParams(intent, this.#symbol);
     const quantity = positiveUnits(intent.quantity);
     if (['symbol', 'clientOrderId', 'side', 'positionSide', 'type'].some((field) => order[field] !== expected[field])
