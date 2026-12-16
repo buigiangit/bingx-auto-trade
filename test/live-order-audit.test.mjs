@@ -30,6 +30,8 @@ function scenario(t, { error, becomeNonFlat = false } = {}) {
   let positions = [];
   let openOrders = [];
   let historicalOrders = [];
+  let queuedOrders;
+  let historyError;
   let order;
   let snapshots = 0;
   let time = BOUNDARY + 2_000;
@@ -54,9 +56,16 @@ function scenario(t, { error, becomeNonFlat = false } = {}) {
     async signedGet(path, params) {
       if (path.endsWith('/positionSide/dual')) return { dualSidePosition: false };
       if (path.endsWith('/openOrders')) return { orders: openOrders };
-      if (path.endsWith('/positions')) return positions;
+      if (path.endsWith('/positions')) {
+        if (queuedOrders) {
+          openOrders = queuedOrders;
+          queuedOrders = undefined;
+        }
+        return positions;
+      }
       if (path.endsWith('/trade/allOrders')) {
         historyRequests.push(params);
+        if (historyError) throw historyError;
         return historicalOrders;
       }
       assert.match(path, /\/trade\/order$/);
@@ -97,6 +106,8 @@ function scenario(t, { error, becomeNonFlat = false } = {}) {
     intent: () => StateFile.read(statePath).intent, snapshots: () => snapshots,
     advanceBar() { time += M15_MS; },
     clearPositions() { positions = []; },
+    queueOpenOrder() { queuedOrders = [{ symbol: SYMBOL, status: 'NEW' }]; },
+    failHistory(error) { historyError = error; },
     restart() {
       trader.close();
       trader = openTrader();
@@ -185,13 +196,12 @@ test('transport failures and duplicate-ID errors remain unresolved and never POS
   }
 });
 
-test('order history after 109421 leaves an ambiguous intent awaiting when exact evidence is missing', async t => {
+test('conflicting or potentially active history retains the original intent', async t => {
   const error = new BingXError('Phản hồi gửi lệnh bị gián đoạn.');
   const { trader, posts, intent, snapshots, historyRequests, setHistory, advanceBar } = scenario(t, { error });
   await assert.rejects(trader.cycle(), /BingX 109421.*lịch sử/);
   assert.equal(historyRequests.at(-1)?.symbol, SYMBOL);
   for (const records of [
-    [{ clientOrderId: 'an-unrelated-order' }],
     [{ status: 'NEW' }],
     [{ status: 'CANCELLED', executedQty: '0.01' }],
     [{}, {}],
@@ -206,6 +216,52 @@ test('order history after 109421 leaves an ambiguous intent awaiting when exact 
   }
   assert.equal(posts.length, 1);
   assert.equal(snapshots(), 1);
+});
+
+test('missing historical order releases an old persisted intent after two flat checks and uses a new ID', async t => {
+  const error = new BingXError('Phản hồi gửi lệnh bị gián đoạn.');
+  const { trader, posts, intent, snapshots, setHistory, advanceBar, restart, log } = scenario(t, { error });
+  await assert.rejects(trader.cycle(), /Bot tiếp tục đối soát yêu cầu đang chờ/);
+  const oldId = intent().clientId;
+  setHistory({ clientOrderId: 'an-unrelated-order' });
+  advanceBar();
+  const restored = restart();
+  assert.match(await restored.cycle(), /^\[ORDER_RESUMED_FLAT\].*BTC-USDT/);
+  assert.equal(intent().clientId, oldId);
+  assert.equal(intent().state, 'complete');
+  assert.equal(snapshots(), 1, 'recovery itself does not scan or post a signal');
+  assert.equal(posts.length, 1);
+  assert.equal(stage(log, 'ORDER_FILLED').length, 0);
+  await assert.rejects(restored.cycle(), /Bot tiếp tục đối soát yêu cầu đang chờ/);
+  assert.equal(posts.length, 2);
+  assert.notEqual(posts[1].clientOrderId, oldId);
+});
+
+test('missing history keeps a position or an order that appears during the flat recheck blocked', async t => {
+  const error = new BingXError('Phản hồi gửi lệnh bị gián đoạn.');
+  const { trader, posts, intent, clearPositions, queueOpenOrder, advanceBar, log } =
+    scenario(t, { error, becomeNonFlat: true });
+  await assert.rejects(trader.cycle(), /Bot tiếp tục đối soát yêu cầu đang chờ/);
+  advanceBar();
+  await assert.rejects(trader.cycle(), /đang có vị thế/);
+  clearPositions();
+  advanceBar();
+  queueOpenOrder();
+  await assert.rejects(trader.cycle(), /đang có lệnh mở/);
+  assert.equal(intent().state, 'awaiting');
+  assert.equal(posts.length, 1);
+  assert.equal(stage(log, 'ORDER_RESUMED_FLAT').length, 0);
+});
+
+test('a history API failure keeps an old intent blocked even when the account is flat', async t => {
+  const error = new BingXError('Phản hồi gửi lệnh bị gián đoạn.');
+  const { trader, posts, intent, failHistory, advanceBar } = scenario(t, { error });
+  await assert.rejects(trader.cycle());
+  advanceBar();
+  failHistory(new BingXError('BingX trả HTTP 429.', { httpStatus: 429 }));
+  await assert.rejects(trader.cycle(), /Không đọc được lịch sử lệnh.*429/);
+  assert.equal(intent().state, 'awaiting');
+  assert.equal(posts.length, 1);
 });
 
 test('matching terminal history releases a persisted intent only after the account is flat', async t => {
