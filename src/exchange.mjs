@@ -393,6 +393,7 @@ export class ExchangeTrader {
   #entryMode;
   #nextQuoteAt = 0;
   #priceFeed;
+  #candleFeed;
   #onFill;
   #momentum;
   #momentumLog;
@@ -406,7 +407,7 @@ export class ExchangeTrader {
   #unmatchedHistory;
 
   constructor({ statePath, symbol, notional, rewardRisk, client, accountIdentity, maySubmit = () => true,
-    entryFilter, directionFilter, intrabar = false, priceFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
+    entryFilter, directionFilter, intrabar = false, priceFeed, candleFeed, entryMode = 'strict', onFill, momentumLog, reviewLog,
     probabilityModel, skipH4 = false, useM15Neutral = false, rankObserver, minEntryScore }) {
     const hasScalp = entryMode === 'scalp' || entryMode === 'combined';
     if (!['vst', 'live'].includes(client.mode) || !SYMBOL_PATTERN.test(symbol)
@@ -423,7 +424,8 @@ export class ExchangeTrader {
         || (minEntryScore !== undefined && (entryMode !== 'combined'
           || (minEntryScore !== Infinity && (!Number.isInteger(minEntryScore) || minEntryScore < 0 || minEntryScore > 10))))
         || !ENTRY_MODES.includes(entryMode) || (entryMode !== 'strict' && (!intrabar || !entryFilter))
-        || (priceFeed && (client.mode !== 'live' || !intrabar))) {
+        || (priceFeed && (client.mode !== 'live' || !intrabar))
+        || (candleFeed && (!priceFeed || entryMode !== 'combined' || typeof candleFeed.forTime !== 'function'))) {
       throw new Error('Cấu hình đặt lệnh BingX không hợp lệ.');
     }
     this.#client = client;
@@ -438,6 +440,7 @@ export class ExchangeTrader {
     this.#intrabar = intrabar;
     this.#entryMode = entryMode;
     this.#priceFeed = priceFeed;
+    this.#candleFeed = candleFeed;
     this.#onFill = onFill;
     this.#probabilityModel = probabilityModel;
     this.#skipH4 = skipH4;
@@ -839,12 +842,21 @@ export class ExchangeTrader {
     const withBook = scalp || combined;
     let snapshot, quote;
     try {
-      snapshot = await this.#client.snapshot(this.#symbol, {
-        includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
-        ...(withBook ? { includeM1: true } : {}), ...(this.#skipH4 ? { includeH4: false } : {}),
-      });
+      if (this.#candleFeed) {
+        if (!this.#candleFeed.latest) return this.#candleFeed.forTime().message;
+      } else {
+        snapshot = await this.#client.snapshot(this.#symbol, {
+          includeM5: this.#intrabar, reuseClock: Boolean(this.#priceFeed),
+          ...(withBook ? { includeM1: true } : {}), ...(this.#skipH4 ? { includeH4: false } : {}),
+        });
+      }
       if (withBook) quote = await this.#scanBook();
       else if (this.#intrabar) quote = await this.#entryQuote();
+      if (this.#candleFeed) {
+        const context = this.#candleFeed.forTime(quote.timestamp);
+        if (!context.snapshot) return context.message;
+        snapshot = context.snapshot;
+      }
     } catch (error) {
       if (!(error instanceof BingXError)) throw error;
       if (error.missingClosedInterval) return `[MARKET_SYNC] ${this.#symbol} ${error.message}`;

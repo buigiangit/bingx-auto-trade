@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { DEFAULT_OPENAI_MODEL, OpenAIAnalyzer } from './ai.mjs';
 import { AIRankObserver } from './ai-rank.mjs';
 import { BingXClient } from './bingx.mjs';
+import { LiveCandleFeed } from './candle-feed.mjs';
 import { ExchangeTrader } from './exchange.mjs';
 import { startImpulseObserver } from './impulse-observer.mjs';
 import { DEFAULT_PAPER_CONFIG, PaperTrader } from './paper.mjs';
@@ -15,6 +16,24 @@ import { makeTelegramNotifier } from './telegram.mjs';
 
 const STREAM_CHECK_INTERVAL_MS = 2_000;
 const VST_TEST_RECONCILE_MS = 12_000;
+
+async function waitForLiveUpdate(priceFeed, priceVersion, candleFeed, candleVersion, timeoutMs, signal) {
+  const waitForPrice = async waitSignal => {
+    await pause(STREAM_CHECK_INTERVAL_MS, undefined, { signal: waitSignal });
+    return priceFeed.waitForPrice(priceVersion, timeoutMs - STREAM_CHECK_INTERVAL_MS, waitSignal);
+  };
+  if (!candleFeed) return waitForPrice(signal);
+  if (candleFeed.version !== candleVersion) return;
+  const candleReady = new AbortController();
+  const unsubscribe = candleFeed.onUpdate(() => candleReady.abort());
+  try {
+    await waitForPrice(AbortSignal.any([signal, candleReady.signal]));
+  } catch (error) {
+    if (signal.aborted || !candleReady.signal.aborted) throw error;
+  } finally {
+    unsubscribe();
+  }
+}
 
 const HELP = `Bot BingX USDT-M H4/H1/M15/M5
   paper  [--ai] [--symbol BTC-USDT] [--state PATH] [--once]
@@ -146,7 +165,7 @@ export async function run(args, {
     return 0;
   }
 
-  let trader, priceFeed, telegram, rankObserver, impulseObserver;
+  let trader, priceFeed, candleFeed, telegram, rankObserver, impulseObserver;
   try {
     if (!Object.hasOwn(OPTIONS, command)) throw new Error('Lệnh không hợp lệ. Dùng --help.');
     const { values, tokens } = parseArgs({ args: rest, options: OPTIONS[command], tokens: true });
@@ -238,6 +257,15 @@ export async function run(args, {
       if (command === 'live' && !values.once && !reconcileOnly) {
         priceFeed = new BingXPriceFeed(symbol, { stream: hasScalp ? 'bookTicker' : 'lastPrice' });
       }
+      const marketNow = () => {
+        try { return client.now(); } catch { return Date.now(); }
+      };
+      if (priceFeed && entryMode === 'combined') {
+        candleFeed = new LiveCandleFeed({ symbol, now: marketNow, log,
+          read: signal => client.snapshot(symbol,
+            { includeH4: !skipH4, includeM5: true, includeM1: true, reuseClock: true, signal }),
+        });
+      }
       if (priceFeed && entryMode === 'combined' && symbol === 'BTC-USDT' && ai
           && env.BINGX_AI_RANK_OBSERVE?.trim() === 'true') {
         rankObserver = new AIRankObserver({ feed: priceFeed, log });
@@ -246,7 +274,7 @@ export async function run(args, {
       trader = new ExchangeTrader({
         statePath, symbol, rewardRisk, client, accountIdentity: creds.apiKey,
         notional: values.notional, entryFilter, directionFilter, intrabar: true, maySubmit: () => !signal.aborted,
-        priceFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
+        priceFeed, candleFeed, entryMode, onFill: telegram?.record, reviewLog: ai ? log : undefined,
         probabilityModel, skipH4, useM15Neutral, rankObserver, minEntryScore,
         momentumLog: entryMode === 'combined' || (entryMode === 'scalp' && env.BINGX_MOMENTUM_SHADOW?.trim() === 'true')
           ? log : undefined,
@@ -267,6 +295,7 @@ export async function run(args, {
         }
       }
       priceFeed?.start();
+      candleFeed?.start();
       if (priceFeed && entryMode === 'combined' && env.BINGX_IMPULSE_SHADOW?.trim() === 'true') {
         try {
           impulseObserver = startImpulseObserver({
@@ -275,9 +304,7 @@ export async function run(args, {
             readSnapshot: () => client.snapshot(symbol, {
               includeH4: false, includeM5: true, includeM1: true, reuseClock: true, rollingM1: true,
             }),
-            now: () => {
-              try { return client.now(); } catch { return Date.now(); }
-            },
+            now: marketNow,
           });
         } catch (error) {
           log(`[FAST_ERROR] ${symbol} ${error.message}`);
@@ -300,6 +327,7 @@ export async function run(args, {
         return 0;
       }
       const priceVersion = priceFeed?.version;
+      const candleVersion = candleFeed?.version;
       let waitForPrice = false;
       try {
         await cycle();
@@ -312,8 +340,7 @@ export async function run(args, {
       }
       const pollMs = pollSeconds * 1_000;
       if (waitForPrice) {
-        await pause(STREAM_CHECK_INTERVAL_MS, undefined, { signal });
-        await priceFeed.waitForPrice(priceVersion, pollMs - STREAM_CHECK_INTERVAL_MS, signal);
+        await waitForLiveUpdate(priceFeed, priceVersion, candleFeed, candleVersion, pollMs, signal);
       } else {
         await pause(pollMs, undefined, { signal });
       }
@@ -324,10 +351,14 @@ export async function run(args, {
     err(error.message);
     return 1;
   } finally {
+    const candleClose = candleFeed?.close();
     try { impulseObserver?.close(); } catch (error) { err(`[FAST_ERROR] ${error.message}`); }
     rankObserver?.close();
     priceFeed?.close();
-    try { await trader?.close(); } finally { await telegram?.close(); }
+    try { await trader?.close(); } finally {
+      await telegram?.close();
+      await candleClose;
+    }
   }
 }
 
