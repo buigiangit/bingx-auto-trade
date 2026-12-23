@@ -16,7 +16,7 @@ const HISTORY = 320;
 const KLINE_SPACING_MS = 1_500;
 const KLINE_BACKOFF_MS = 5_000;
 const KLINE_MAX_WAIT_MS = 10_000;
-const PUBLICATION_GRACE_MS = 3_000;
+export const PUBLICATION_GRACE_MS = 3_000;
 const CLOCK_MAX_AGE_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 
@@ -175,36 +175,40 @@ export class BingXClient {
   }
 
   async snapshot(symbol, { includeH4 = true, includeM5 = false, includeM1 = false,
-    reuseClock = false, rollingM1 = false } = {}) {
+    reuseClock = false, rollingM1 = false, signal } = {}) {
     if (typeof symbol !== 'string' || !/^[A-Z0-9]+-USDT$/.test(symbol)) {
       throw new BingXError('Cặp BingX phải có dạng BTC-USDT.');
     }
+    signal?.throwIfAborted();
     if (!reuseClock || !this.#clock || performance.now() - this.#clock.midpoint > CLOCK_MAX_AGE_MS) {
       await this.syncClock();
     }
     const cutoff = (reuseClock ? this.now() : this.#clock.serverTime) - PUBLICATION_GRACE_MS;
-    const context = includeH4 ? { h4: await this.#candles('4h', symbol, cutoff) } : { skipH4: true };
-    const h1 = await this.#candles('1h', symbol, cutoff);
-    const m15 = await this.#candles('15m', symbol, cutoff);
+    const candles = (interval, end = cutoff, suffix = '') => this.#candles(interval, symbol, end, suffix, signal);
+    const context = includeH4 ? { h4: await candles('4h') } : { skipH4: true };
+    const h1 = await candles('1h');
+    const m15 = await candles('15m');
     if (!includeM5 && !includeM1) return { ...context, h1, m15 };
-    const m5 = await this.#candles('5m', symbol, cutoff);
+    const m5 = await candles('5m');
     if (!includeM1) return { ...context, h1, m15, m5 };
     // Anchor M1 to the current M5 boundary so the approved trigger stays fixed.
     const m5Boundary = cutoff - cutoff % M5_MS;
-    const m1 = await this.#candles('1m', symbol, rollingM1 ? cutoff : m5Boundary, rollingM1 ? ':rolling' : '');
+    const m1 = await candles('1m', rollingM1 ? cutoff : m5Boundary, rollingM1 ? ':rolling' : '');
     return { ...context, h1, m15, m5, m1 };
   }
 
-  #candles(interval, symbol, cutoff, cacheSuffix = '') {
+  #candles(interval, symbol, cutoff, cacheSuffix, signal) {
+    signal?.throwIfAborted();
     const latestOpen = latestClosedOpen(cutoff, interval);
     const key = `${symbol}:${interval}${cacheSuffix}`;
     const cached = this.#candleCache.get(key);
     if (cached?.latestOpen === latestOpen) return cached.candles;
     const load = this.#klineQueue.then(async () => {
+      signal?.throwIfAborted();
       const cached = this.#candleCache.get(key);
       if (cached?.latestOpen === latestOpen) return cached.candles;
 
-      const rows = await this.#readKlines({ interval, symbol, limit: HISTORY });
+      const rows = await this.#readKlines({ interval, symbol, limit: HISTORY }, signal);
       const candles = closedCandles(rows, interval, cutoff);
       this.#candleCache.set(key, { latestOpen, candles });
       return candles;
@@ -213,16 +217,16 @@ export class BingXClient {
     return load;
   }
 
-  async #readKlines(params) {
+  async #readKlines(params, signal) {
     for (let attempt = 0; ; attempt++) {
       const wait = this.#nextKlineAt - performance.now();
       if (wait > KLINE_MAX_WAIT_MS) {
         throw new BingXError('BingX đang giới hạn truy vấn nến. Bot sẽ chờ vòng sau.');
       }
-      if (wait > 0) await sleep(Math.ceil(wait));
+      if (wait > 0) await sleep(Math.ceil(wait), undefined, { signal });
 
       try {
-        return await this.publicGet(KLINES, params);
+        return await this.publicGet(KLINES, params, signal);
       } catch (error) {
         if (error.apiCode !== 100410 && error.httpStatus !== 429) throw error;
         const backoff = Math.max(KLINE_BACKOFF_MS * (attempt + 1), error.retryAfterMs ?? 0);
@@ -234,8 +238,8 @@ export class BingXClient {
     }
   }
 
-  publicGet(path, params = {}) {
-    return this.#request('GET', path, params, false);
+  publicGet(path, params = {}, signal) {
+    return this.#request('GET', path, params, false, signal);
   }
 
   signedGet(path, params = {}) {
@@ -247,7 +251,7 @@ export class BingXClient {
     return this.#request('POST', path, params, true);
   }
 
-  async #request(method, path, params, signed) {
+  async #request(method, path, params, signed, signal) {
     if (typeof path !== 'string' || !/^\/openApi\/swap\/v\d+(?:\/[A-Za-z0-9]+)+$/.test(path)) {
       throw new BingXError('Endpoint BingX không hợp lệ.');
     }
@@ -277,7 +281,8 @@ export class BingXClient {
     }
 
     const url = HOSTS[this.#mode] + path + (method === 'GET' && wire ? '?' + wire : '');
-    const init = { method, headers, redirect: 'error', signal: AbortSignal.timeout(8_000) };
+    const timeout = AbortSignal.timeout(8_000);
+    const init = { method, headers, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
     if (method === 'POST') {
       headers['Content-Type'] = 'application/x-www-form-urlencoded';
       init.body = wire;

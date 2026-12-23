@@ -786,6 +786,46 @@ test('combined waits for publication at rollover and resumes once M5 aligns with
   }
 });
 
+test('the LIVE combined order path reads the background candle feed and checks a fresh execution quote', async t => {
+  let reviews = 0;
+  let book;
+  let context;
+  let expectedTime;
+  const { create, client, state } = makeExchange(t, { mode: 'live', intrabar: true, entryMode: 'combined',
+    priceFeed: { get latest() { return book; } },
+    candleFeed: {
+      get latest() { return context ?? {}; },
+      forTime(time) {
+        assert.equal(time, expectedTime);
+        return context ? { snapshot: context } : { message: '[MARKET_SYNC] Chờ dữ liệu M5.' };
+      },
+    },
+    async entryFilter({ signal }) {
+      reviews++;
+      return { decision: 'approve', reason: 'Giá xác nhận nhịp hồi.', stopLossPrice: signal.allowedStops[0] };
+    },
+  });
+  scalpMarket(client, 1);
+  client.snapshot = async () => assert.fail('The order scan should use the background candles.');
+  expectedTime = client.time - client.quoteAge;
+  book = { timestamp: expectedTime, bid: 1003.6, ask: 1003.7 };
+  const trader = create();
+  try {
+    assert.match(await trader.cycle(), /^\[MARKET_SYNC\]/);
+    assert.equal(reviews, 0);
+    assert.equal(client.submissions.length, 0);
+    context = scalpSnapshot(1);
+    client.book.push([3.65]);
+    assert.match(await trader.cycle(), /COMBINED_SCALP.*đã xác nhận SL\/TP/);
+    assert.equal(reviews, 1);
+    assert.equal(client.submissions.length, 1);
+    assert.equal(state().intent.state, 'protected');
+    assert.deepEqual(client.book, []);
+  } finally {
+    trader.close();
+  }
+});
+
 test('LIVE score threshold accepts the same seven-point candidate at 7 and blocks it at 8', async t => {
   const scores = { structure: 3, momentum: 2, room: 2 };
   for (const minimum of [8, 7]) {
