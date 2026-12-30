@@ -25,6 +25,7 @@ test('formats actual market fills with the AI entry reason and disclaimer', () =
   const short = formatFill({ ...fill, side: 'SHORT', mode: 'VST', aiReason: undefined });
   assert.match(short, /^🔴 SHORT Market  #BTC\n/);
   assert.ok(short.endsWith(`📝 Lý do: Lệnh BingX VST chưa có lý do AI được lưu.\n\n${DISCLAIMER}`));
+  assert.match(formatFill({ ...fill, symbol: 'NCCOGOLD2USD-USDT' }), /^🟢 LONG Market  #GOLD\n/);
 });
 
 test('keeps an unsent fill across restart and sends one message per confirmed fill', async t => {
@@ -74,7 +75,7 @@ test('upgrades a queued legacy fill when only its old text was saved', async t =
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const statePath = join(directory, 'live.json');
   const destination = createHash('sha256').update(`123456:${CHAT}`).digest('hex').slice(0, 20);
-  const legacy = `🔴 SHORT Market  #BTC\n\n👉 Entry: 100 USDT\n\n👉 Stoploss: 101 USDT\n\n👉 TP: 98 USDT\n\n📌 Đã khớp 0.002 BTC · BingX LIVE\n⚠️ SL/TP gửi kèm · BingX đang được đối soát\nMã lệnh ${ID}`;
+  const legacy = `🔴 SHORT Market  #NCCOGOLD2USD\n\n👉 Entry: 100 USDT\n\n👉 Stoploss: 101 USDT\n\n👉 TP: 98 USDT\n\n📌 Đã khớp 0.002 · BingX LIVE\n⚠️ SL/TP gửi kèm · BingX đang được đối soát\nMã lệnh ${ID}`;
   writeFileSync(`${statePath}.telegram-${destination}.json`, JSON.stringify({ pending: [{ id: ID, text: legacy }], sent: [] }));
   const messages = [];
   const notifier = makeTelegramNotifier({ env: { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: CHAT }, statePath,
@@ -85,6 +86,7 @@ test('upgrades a queued legacy fill when only its old text was saved', async t =
   notifier.start();
   await notifier.close();
   assert.equal(messages.length, 1);
+  assert.match(messages[0], /^🔴 SHORT Market  #GOLD\n/);
   assert.ok(messages[0].endsWith(`TP: 98 USDT\n\n📝 Lý do: Lệnh này chưa có lý do AI được lưu.\n\n${DISCLAIMER}`));
   assert.doesNotMatch(messages[0], /Đã khớp|đối soát|Mã lệnh/);
 });

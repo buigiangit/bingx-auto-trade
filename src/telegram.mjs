@@ -13,9 +13,15 @@ function reasonLine(mode, aiReason) {
   return `📝 Lý do: ${reason}`;
 }
 
+function displayTicker(base) {
+  return base === 'NCCOGOLD2USD' ? 'GOLD' : base;
+}
+
 function updatePendingText(text) {
-  if (text.endsWith(DISCLAIMER_FOOTER)) return text;
-  const message = text.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/,
+  const renamed = text.replace(/^((?:🟢 LONG|🔴 SHORT) Market  #)([A-Z0-9]{1,30})(?=\n)/,
+    (_header, prefix, base) => prefix + displayTicker(base));
+  if (renamed.endsWith(DISCLAIMER_FOOTER)) return renamed;
+  const message = renamed.replace(/\n\n📌 Đã khớp [^\n]* · BingX (LIVE|VST)\n[^\n]*\nMã lệnh bingx-[a-f0-9]{32}$/,
     (_suffix, mode) => `\n\n${reasonLine(mode)}`);
   return message + DISCLAIMER_FOOTER;
 }
@@ -34,12 +40,12 @@ export function formatFill(fill) {
       || !['LIVE', 'VST'].includes(mode) || !/^bingx-[a-f0-9]{32}$/.test(clientId)) {
     throw new Error('Thông tin lệnh khớp không hợp lệ.');
   }
-  const base = symbol.slice(0, -5);
+  const ticker = displayTicker(symbol.slice(0, -5));
   const entry = decimal(fill.entry);
   const stop = decimal(fill.stop);
   const target = decimal(fill.target);
   return [
-    `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${base}`,
+    `${side === 'LONG' ? '🟢' : '🔴'} ${side} Market  #${ticker}`,
     '', `👉 Entry: ${entry} USDT`, '', `👉 Stoploss: ${stop} USDT`, '', `👉 TP: ${target} USDT`, '',
     reasonLine(mode, aiReason),
   ].join('\n') + DISCLAIMER_FOOTER;
